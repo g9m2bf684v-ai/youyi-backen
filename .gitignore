@@ -1,0 +1,14 @@
+/target/
+/benchmarks/
+/docs/benchmarking.md
+/docs/node_modules/
+/docs/.vitepress/cache/
+/docs/.vitepress/dist/
+/docs/.vitepress/.temp/
+/.local/
+/.youyi-cache/
+/.env
+/.env.*
+*.log
+*.pem
+*.key

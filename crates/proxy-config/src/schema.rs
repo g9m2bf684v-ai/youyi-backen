@@ -1,0 +1,421 @@
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+
+use serde::Deserialize;
+
+use crate::{
+    Hysteria2Inbound, Hysteria2Outbound, MultiplexInbound, MultiplexOutbound, TuicInbound,
+    TuicOutbound, named::unique_map,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub config_files: BTreeMap<String, PathBuf>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub remote_configs: BTreeMap<String, RemoteConfig>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub logging: Logging,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "interface", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteConfig {
+    V2node(PanelBinding),
+    V2board(ClassicBinding),
+    Auto(AutoBinding),
+}
+
+/// Let the adapter decide between the V2Node API and the classic UniProxy API
+/// from the panel's first response. `node_type` is optional: without it only
+/// the V2Node API can be probed.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoBinding {
+    pub url: String,
+    pub token: SecretValue,
+    pub node_ids: Vec<u64>,
+    pub node_type: Option<String>,
+    pub max_user_staleness: Option<String>,
+    pub tls: Option<LocalTls>,
+    pub pull_interval: Option<u64>,
+    pub push_interval: Option<u64>,
+}
+
+/// A per-protocol node on a classic V2Board / Xboard / V3Board panel
+/// (`/api/v1/server/UniProxy/config?node_type=...`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassicBinding {
+    pub url: String,
+    pub token: SecretValue,
+    pub node_ids: Vec<u64>,
+    /// Panel node type: `vless`, `vmess`, `trojan`, `shadowsocks`,
+    /// `hysteria2`, `tuic`, `anytls` or `mieru`.
+    pub node_type: String,
+    pub max_user_staleness: Option<String>,
+    /// PEM files used when the panel enables TLS but does not provide a
+    /// certificate. Omit to generate a self-signed certificate at runtime.
+    pub tls: Option<LocalTls>,
+    /// Node configuration poll interval in seconds; the panel `base_config`
+    /// wins when it provides one.
+    pub pull_interval: Option<u64>,
+    /// Traffic report interval in seconds; the panel `base_config` wins when
+    /// it provides one.
+    pub push_interval: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTls {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logging {
+    #[serde(default)]
+    pub level: LogLevel,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub max_connections: Option<usize>,
+    pub handshake_timeout: Option<String>,
+    pub connect_timeout: Option<String>,
+    pub idle_timeout: Option<String>,
+    pub relay_buffer_budget: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelBinding {
+    pub url: String,
+    pub token: SecretValue,
+    pub node_ids: Vec<u64>,
+    pub max_user_staleness: Option<String>,
+    /// PEM files used when a v2node panel enables TLS without sending a
+    /// certificate. Omit to use the panel certificate or a self-signed one.
+    pub tls: Option<LocalTls>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SecretReference {
+    Env { env: String },
+    File { file: PathBuf },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SecretValue {
+    Literal(String),
+    Reference(SecretReference),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Socks5,
+    Vless,
+    Vmess,
+    Trojan,
+    Shadowsocks,
+    Hysteria2,
+    Tuic,
+    Anytls,
+    Mieru,
+    Direct,
+    Reject,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inbound {
+    pub protocol: Protocol,
+    pub listen: SocketAddr,
+    pub user_set: Option<String>,
+    pub cipher: Option<String>,
+    pub password: Option<SecretValue>,
+    pub server_key: Option<SecretValue>,
+    pub decryption: Option<SecretValue>,
+    pub hysteria2: Option<Hysteria2Inbound>,
+    pub tuic: Option<TuicInbound>,
+    pub anytls: Option<AnyTlsInbound>,
+    pub mieru: Option<MieruInbound>,
+    pub multiplex: Option<MultiplexInbound>,
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
+    pub security: Security,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyTlsInbound {
+    pub padding_scheme: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MieruInbound {
+    #[serde(default)]
+    pub require_user_hint: bool,
+    #[serde(default)]
+    pub network: MieruNetwork,
+    pub mtu: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MieruNetwork {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MieruSettings {
+    #[serde(default)]
+    pub network: MieruNetwork,
+    pub mtu: Option<u16>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outbound {
+    /// Display name for graphical clients.
+    pub name: Option<String>,
+    pub protocol: Protocol,
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub uuid: Option<SecretValue>,
+    pub encryption: Option<SecretValue>,
+    pub hysteria2: Option<Hysteria2Outbound>,
+    pub tuic: Option<TuicOutbound>,
+    pub mieru: Option<MieruSettings>,
+    pub flow: Option<VlessFlow>,
+    pub packet_encoding: Option<VlessPacketEncoding>,
+    pub multiplex: Option<MultiplexOutbound>,
+    pub username: Option<String>,
+    pub cipher: Option<String>,
+    pub password: Option<SecretValue>,
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
+    pub security: Security,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum VlessPacketEncoding {
+    #[default]
+    Native,
+    Xudp,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub enum VlessFlow {
+    #[serde(rename = "xtls-rprx-vision")]
+    Vision,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Transport {
+    #[default]
+    #[serde(alias = "tcp")]
+    Raw,
+    Quic,
+    #[serde(rename = "httpupgrade")]
+    HttpUpgrade(crate::HttpUpgrade),
+    Xhttp(crate::Xhttp),
+    #[serde(alias = "kcp")]
+    Mkcp(crate::Mkcp),
+    #[serde(alias = "websocket")]
+    Ws {
+        #[serde(default = "root_path")]
+        path: String,
+        host: Option<String>,
+    },
+    H2 {
+        #[serde(default = "root_path")]
+        path: String,
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+    Grpc {
+        service_name: String,
+        authority: Option<String>,
+    },
+}
+
+impl Transport {
+    pub fn is_xhttp_h3(&self) -> bool {
+        matches!(self, Self::Xhttp(settings) if settings.http_version == crate::HttpVersion::H3)
+    }
+
+    pub fn uses_h2(&self) -> bool {
+        matches!(self, Self::H2 { .. } | Self::Grpc { .. })
+            || matches!(self, Self::Xhttp(settings) if settings.http_version == crate::HttpVersion::H2)
+    }
+}
+
+fn root_path() -> String {
+    "/".to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Fingerprint {
+    #[default]
+    Rustls,
+    Chrome,
+    Firefox,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Security {
+    #[default]
+    None,
+    Tls {
+        server_name: Option<String>,
+        certificate_file: Option<PathBuf>,
+        ca_file: Option<PathBuf>,
+        pinned_peer_cert_sha256: Option<crate::CertificatePin>,
+        private_key: Option<SecretReference>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        fingerprint: Option<Fingerprint>,
+    },
+    Reality {
+        target: Option<String>,
+        #[serde(default)]
+        server_names: Vec<String>,
+        private_key: Option<SecretReference>,
+        #[serde(default)]
+        short_ids: Vec<String>,
+        public_key: Option<SecretValue>,
+        server_name: Option<String>,
+        short_id: Option<String>,
+        fingerprint: Option<Fingerprint>,
+    },
+}
+
+impl Security {
+    pub fn fingerprint(&self) -> Fingerprint {
+        match self {
+            Self::None => Fingerprint::Rustls,
+            Self::Tls { fingerprint, .. } | Self::Reality { fingerprint, .. } => {
+                fingerprint.unwrap_or_default()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    #[serde(default, deserialize_with = "unique_map")]
+    pub inbounds: BTreeMap<String, Inbound>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub outbounds: BTreeMap<String, Outbound>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub user_sets: BTreeMap<String, UserSet>,
+    pub routing: Option<Routing>,
+    pub geodata: Option<crate::GeoData>,
+    pub dns: Option<crate::Dns>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct UserSet(#[serde(deserialize_with = "unique_map")] pub BTreeMap<String, LocalUser>);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalUser {
+    pub uuid: Option<SecretValue>,
+    pub key: Option<SecretValue>,
+    pub password: Option<SecretValue>,
+    pub flow: Option<VlessFlow>,
+    pub speed_limit: Option<String>,
+    pub device_limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routing {
+    pub default_outbound: String,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(rename = "match")]
+    pub selector: Selector,
+    pub outbound: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selector {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub domain_suffixes: Vec<String>,
+    #[serde(default)]
+    pub domain_keywords: Vec<String>,
+    #[serde(default)]
+    pub domain_wildcards: Vec<String>,
+    #[serde(default)]
+    pub domain_regexes: Vec<String>,
+    #[serde(default)]
+    pub ip_cidrs: Vec<String>,
+    #[serde(default)]
+    pub source_ip_cidrs: Vec<String>,
+    #[serde(default)]
+    pub geosite: Vec<String>,
+    #[serde(default)]
+    pub geoip: Vec<String>,
+    #[serde(default)]
+    pub source_geoip: Vec<String>,
+    #[serde(default)]
+    pub destination_ports: Vec<PortSpec>,
+    #[serde(default)]
+    pub source_ports: Vec<PortSpec>,
+    pub network: Option<String>,
+    #[serde(default)]
+    pub inbounds: Vec<String>,
+    #[serde(default)]
+    pub and: Option<Vec<Selector>>,
+    #[serde(default)]
+    pub or: Option<Vec<Selector>>,
+    pub not: Option<Box<Selector>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpec {
+    Port(u16),
+    Range(String),
+}

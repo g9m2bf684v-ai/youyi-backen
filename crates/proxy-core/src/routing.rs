@@ -1,0 +1,690 @@
+pub mod geodata;
+pub(crate) mod matcher;
+
+use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc};
+
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::BoxFuture;
+use proxy_config::{
+    Dns, MultiplexOutbound, Outbound, Protocol, Routing, Security, Transport, VlessFlow,
+    VlessPacketEncoding,
+};
+use uuid::Uuid;
+
+use crate::{
+    Stream,
+    dns::{NodeResolver, ProxyDial, Resolver},
+    protocol::{
+        Destination, anytls, datagram::DatagramLink, mieru, mux, quic, shadowsocks, socks5, trojan,
+        vless, vmess,
+    },
+    transport::Egress,
+};
+
+use self::{geodata::GeoData, matcher::CompiledRouting};
+
+pub struct Router {
+    routes: Option<CompiledRouting>,
+    outbounds: BTreeMap<String, Arc<RouteOutbound>>,
+    resolver: Resolver,
+}
+
+enum RouteOutbound {
+    Direct,
+    Reject,
+    Socks5(Box<socks5::Client>),
+    Mieru(Box<mieru::Client>),
+    Vless(Arc<VlessOutbound>),
+    Anytls(Box<anytls::Client>),
+    Trojan(Box<TrojanOutbound>),
+    Vmess(Arc<VmessOutbound>),
+    Shadowsocks(Box<shadowsocks::Client>),
+    Quic(Box<quic::Client>),
+}
+
+struct VmessOutbound {
+    server: String,
+    port: u16,
+    uuid: Uuid,
+    cipher: vmess::Cipher,
+    transport: Egress,
+    multiplex: Option<mux::Pool>,
+}
+
+impl VmessOutbound {
+    async fn tcp(self: &Arc<Self>, target: &Destination) -> Result<Stream> {
+        if let Some(pool) = &self.multiplex {
+            let outbound = self.clone();
+            return pool
+                .connect(target, async move {
+                    outbound.open(&mux::service(), false).await
+                })
+                .await;
+        }
+        self.open(target, false).await
+    }
+
+    async fn open(&self, target: &Destination, udp: bool) -> Result<Stream> {
+        let stream = self.transport.connect(&self.server, self.port).await?;
+        vmess::connect(stream, self.uuid, target, self.cipher, udp).await
+    }
+}
+
+struct TrojanOutbound {
+    server: String,
+    port: u16,
+    password: trojan::Password,
+    transport: Egress,
+}
+
+impl TrojanOutbound {
+    async fn open(&self, target: &Destination, udp: bool) -> Result<Stream> {
+        let mut stream = self.transport.connect(&self.server, self.port).await?;
+        trojan::write_request(&mut stream, &self.password, target, udp).await?;
+        Ok(stream)
+    }
+}
+
+struct VlessOutbound {
+    server: String,
+    port: u16,
+    uuid: Uuid,
+    transport: Egress,
+    encryption: Option<vless::encryption::Client>,
+    xudp_ids: Option<vless::xudp::SessionIds>,
+    flow: Option<VlessFlow>,
+    multiplex: Option<mux::Pool>,
+}
+
+impl VlessOutbound {
+    async fn tcp(self: &Arc<Self>, target: &Destination) -> Result<Stream> {
+        if let Some(pool) = &self.multiplex {
+            let outbound = self.clone();
+            return pool
+                .connect(target, async move {
+                    outbound.open(&mux::service(), vless::Command::Tcp).await
+                })
+                .await;
+        }
+        self.open(target, vless::Command::Tcp).await
+    }
+
+    async fn open(&self, target: &Destination, command: vless::Command) -> Result<Stream> {
+        let stream = if self.flow.is_some() && self.encryption.is_none() {
+            self.transport
+                .connect_vision(&self.server, self.port)
+                .await?
+        } else {
+            self.transport.connect(&self.server, self.port).await?
+        };
+        let mut stream = match &self.encryption {
+            Some(client) => client.connect(stream).await?,
+            None => stream,
+        };
+        vless::write_request_with_flow(&mut *stream, self.uuid, target, command, self.flow).await?;
+        if self.flow.is_some() {
+            vless::vision::wrap(stream, self.uuid, true, command == vless::Command::Tcp)
+        } else {
+            Ok(vless::response_stream(stream))
+        }
+    }
+
+    async fn udp(&self, target: &Destination, association: Option<u64>) -> Result<DatagramLink> {
+        if let Some(ids) = &self.xudp_ids {
+            let global_id = association.map(|association| ids.destination(association, target));
+            let stream = self.open(target, vless::Command::Xudp).await?;
+            return Ok(DatagramLink::Xudp(Box::new(vless::xudp::Datagrams::new(
+                stream, global_id,
+            ))));
+        }
+        Ok(DatagramLink::LengthPrefixed {
+            stream: self.open(target, vless::Command::Udp).await?,
+            input: Default::default(),
+        })
+    }
+}
+
+impl Router {
+    pub fn with_dns(
+        routes: Option<Routing>,
+        outbounds: BTreeMap<String, Outbound>,
+        dns: Option<Dns>,
+        base: &Path,
+        geodata: &Arc<GeoData>,
+    ) -> Result<Self> {
+        let resolver = Resolver::new(dns, &outbounds)?;
+        let mut router = Self::new(routes, outbounds, base, resolver, geodata)?;
+        let proxy = router
+            .resolver
+            .via_names()
+            .map(|name| {
+                let outbound: Arc<dyn ProxyDial> = router.outbounds[name].clone();
+                (name.to_owned(), outbound)
+            })
+            .collect();
+        router.resolver = router.resolver.with_proxy(proxy);
+        Ok(router)
+    }
+
+    pub fn new(
+        routes: Option<Routing>,
+        outbounds: BTreeMap<String, Outbound>,
+        base: &Path,
+        resolver: Resolver,
+        geodata: &Arc<GeoData>,
+    ) -> Result<Self> {
+        if let Some(settings) = &routes {
+            settings.validate_outbounds(&outbounds)?;
+        }
+        let routes = routes
+            .map(|routes| CompiledRouting::new(routes, geodata))
+            .transpose()?;
+        let outbounds = outbounds
+            .into_iter()
+            .map(|(name, config)| {
+                let outbound = RouteOutbound::new(config, base, resolver.nodes())
+                    .with_context(|| format!("outbound {name}"))?;
+                Ok((name, Arc::new(outbound)))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            routes,
+            outbounds,
+            resolver,
+        })
+    }
+
+    pub fn direct(resolver: Resolver) -> Self {
+        Self {
+            routes: None,
+            outbounds: BTreeMap::new(),
+            resolver,
+        }
+    }
+
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
+    }
+
+    pub async fn connect(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+    ) -> Result<Stream> {
+        match self.select(inbound, source, target, "tcp")? {
+            RouteOutbound::Direct => {
+                let stream = self.resolver.tcp(target).await?;
+                stream.set_nodelay(true)?;
+                Ok(Box::new(stream))
+            }
+            RouteOutbound::Reject => bail!("rejected by routing"),
+            proxy => proxy.connect_tcp(target).await,
+        }
+    }
+
+    pub async fn udp(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+    ) -> Result<DatagramLink> {
+        self.udp_for_association(inbound, source, target, None)
+            .await
+    }
+
+    pub async fn udp_for_association(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+        association: Option<u64>,
+    ) -> Result<DatagramLink> {
+        match self.select(inbound, source, target, "udp")? {
+            RouteOutbound::Direct => Ok(DatagramLink::Direct(self.resolver.udp(target).await?)),
+            RouteOutbound::Reject => bail!("rejected by routing"),
+            proxy => proxy.connect_udp(target, association).await,
+        }
+    }
+
+    pub fn udp_route_name(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+    ) -> Result<Option<&str>> {
+        let route = self.route_name(inbound, source, target, "udp");
+        if let Some(name) = route {
+            ensure!(
+                !matches!(
+                    self.outbounds.get(name).map(Arc::as_ref),
+                    Some(RouteOutbound::Reject)
+                ),
+                "rejected by routing"
+            );
+        }
+        Ok(route)
+    }
+
+    pub fn validate_direct_udp(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                self.select(inbound, source, target, "udp")?,
+                RouteOutbound::Direct
+            ),
+            "UDP requires a direct outbound"
+        );
+        Ok(())
+    }
+
+    fn select(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+        network: &str,
+    ) -> Result<&RouteOutbound> {
+        let Some(route) = self.route_name(inbound, source, target, network) else {
+            return Ok(&RouteOutbound::Direct);
+        };
+        self.outbounds
+            .get(route)
+            .map(Arc::as_ref)
+            .context("outbound missing")
+    }
+
+    fn route_name(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        target: &Destination,
+        network: &str,
+    ) -> Option<&str> {
+        self.routes
+            .as_ref()
+            .map(|settings| settings.outbound(inbound, source, target, network))
+    }
+}
+
+impl RouteOutbound {
+    async fn connect_tcp(&self, target: &Destination) -> Result<Stream> {
+        match self {
+            Self::Socks5(client) => client.connect(target).await,
+            Self::Mieru(client) => client.connect(target).await,
+            Self::Shadowsocks(client) => client.connect(target).await,
+            Self::Quic(client) => client.connect(target).await,
+            Self::Vless(outbound) => outbound.tcp(target).await,
+            Self::Anytls(client) => client.connect(target).await,
+            Self::Trojan(outbound) => outbound.open(target, false).await,
+            Self::Vmess(outbound) => outbound.tcp(target).await,
+            Self::Direct | Self::Reject => bail!("expected a proxy outbound"),
+        }
+    }
+
+    async fn connect_udp(
+        &self,
+        target: &Destination,
+        association: Option<u64>,
+    ) -> Result<DatagramLink> {
+        match self {
+            Self::Mieru(client) => Ok(DatagramLink::Mieru(Box::new(client.udp().await?))),
+            Self::Socks5(client) => Ok(DatagramLink::Socks5(Box::new(client.udp().await?))),
+            Self::Shadowsocks(client) => {
+                Ok(DatagramLink::Shadowsocks(Box::new(client.udp().await?)))
+            }
+            Self::Quic(client) => Ok(DatagramLink::Quic(Box::new(client.udp().await?))),
+            Self::Trojan(outbound) => Ok(DatagramLink::Trojan(Box::new(trojan::Datagrams::new(
+                outbound.open(target, true).await?,
+            )))),
+            Self::Vmess(outbound) => Ok(DatagramLink::LengthPrefixed {
+                stream: outbound.open(target, true).await?,
+                input: Default::default(),
+            }),
+            Self::Anytls(client) => Ok(DatagramLink::LengthPrefixed {
+                stream: client.udp(target).await?,
+                input: Default::default(),
+            }),
+            Self::Vless(outbound) => outbound.udp(target, association).await,
+            Self::Direct | Self::Reject => bail!("expected a proxy outbound"),
+        }
+    }
+
+    fn new(config: Outbound, base: &Path, resolver: NodeResolver) -> Result<Self> {
+        proxy_config::validate_layers(&config.transport, &config.security)?;
+        ensure!(
+            matches!(config.protocol, Protocol::Vless | Protocol::Vmess)
+                || config.multiplex.is_none(),
+            "multiplex requires VLESS or VMess"
+        );
+        ensure!(
+            !matches!(config.transport, Transport::Quic)
+                || matches!(
+                    config.protocol,
+                    Protocol::Vless | Protocol::Trojan | Protocol::Vmess
+                ),
+            "protocol cannot use the QUIC transport"
+        );
+        ensure!(
+            config.protocol == Protocol::Vless || config.encryption.is_none(),
+            "encryption requires VLESS"
+        );
+        ensure!(
+            config.protocol == Protocol::Vless || config.packet_encoding.is_none(),
+            "packet_encoding requires VLESS"
+        );
+        ensure!(
+            config.protocol == Protocol::Vless || config.flow.is_none(),
+            "flow requires VLESS"
+        );
+        ensure!(
+            config.protocol == Protocol::Hysteria2 || config.hysteria2.is_none(),
+            "hysteria2 settings require the Hysteria2 protocol"
+        );
+        ensure!(
+            config.protocol == Protocol::Tuic || config.tuic.is_none(),
+            "tuic settings require the TUIC protocol"
+        );
+        ensure!(
+            config.protocol == Protocol::Mieru || config.mieru.is_none(),
+            "mieru settings require the Mieru protocol"
+        );
+        match config.protocol {
+            Protocol::Direct => Ok(Self::Direct),
+            Protocol::Reject => Ok(Self::Reject),
+            Protocol::Mieru => {
+                ensure!(
+                    matches!(config.transport, Transport::Raw)
+                        && matches!(config.security, Security::None),
+                    "Mieru uses its native transport and encryption"
+                );
+                let name = config.username.context("username is required")?;
+                let password = config
+                    .password
+                    .context("password is required")?
+                    .read(base)?;
+                let account = mieru::Account::new(name, &password)?;
+                Ok(Self::Mieru(Box::new(mieru::Client::new(
+                    config.server.context("server is required")?,
+                    config.port.context("port is required")?,
+                    account,
+                    config.mieru.unwrap_or_default(),
+                    resolver,
+                )?)))
+            }
+            Protocol::Socks5 => {
+                ensure!(
+                    matches!(config.transport, Transport::Raw)
+                        && matches!(config.security, Security::None),
+                    "SOCKS5 outbound uses a direct TCP connection"
+                );
+                ensure!(
+                    config.uuid.is_none() && config.flow.is_none() && config.cipher.is_none(),
+                    "invalid SOCKS5 outbound settings"
+                );
+                let server = config.server.context("server is required")?;
+                let port = config.port.context("port is required")?;
+                let credentials = match (config.username, config.password) {
+                    (Some(name), Some(password)) => Some((name, password.read(base)?)),
+                    (None, None) => None,
+                    _ => bail!("SOCKS5 username and password must be configured together"),
+                };
+                Ok(Self::Socks5(Box::new(socks5::Client::new(
+                    server,
+                    port,
+                    credentials,
+                    resolver,
+                )?)))
+            }
+            Protocol::Shadowsocks => {
+                ensure!(
+                    matches!(config.transport, Transport::Raw)
+                        && matches!(config.security, Security::None),
+                    "Shadowsocks uses its native transport and encryption"
+                );
+                let server = config.server.context("server is required")?;
+                let port = config.port.context("port is required")?;
+                let cipher = config.cipher.context("cipher is required")?;
+                let password = config
+                    .password
+                    .context("password is required")?
+                    .read(base)?;
+                Ok(Self::Shadowsocks(Box::new(shadowsocks::Client::new(
+                    &server, port, &cipher, password, resolver,
+                )?)))
+            }
+            Protocol::Hysteria2 | Protocol::Tuic => {
+                Ok(Self::Quic(Box::new(quic_outbound(config, base, resolver)?)))
+            }
+            Protocol::Vmess => {
+                ensure!(
+                    config.flow.is_none() && config.password.is_none(),
+                    "VMess uses UUID authentication"
+                );
+                let server = config.server.context("server is required")?;
+                let port = config
+                    .port
+                    .filter(|&port| port > 0)
+                    .context("port is required")?;
+                let uuid = config
+                    .uuid
+                    .context("uuid is required")?
+                    .read(base)?
+                    .parse()
+                    .context("invalid VMess UUID")?;
+                let cipher = vmess::Cipher::named(config.cipher.as_deref().unwrap_or("auto"))?;
+                let transport =
+                    Egress::new(config.transport, &config.security, &server, base, resolver)?;
+                let multiplex = multiplex_pool(config.multiplex.as_ref())?;
+                Ok(Self::Vmess(Arc::new(VmessOutbound {
+                    server,
+                    port,
+                    uuid,
+                    cipher,
+                    transport,
+                    multiplex,
+                })))
+            }
+            Protocol::Trojan => {
+                ensure!(
+                    !matches!(config.security, Security::None),
+                    "Trojan requires TLS or REALITY"
+                );
+                ensure!(
+                    config.uuid.is_none() && config.flow.is_none() && config.cipher.is_none(),
+                    "Trojan uses password authentication"
+                );
+                let server = config.server.context("server is required")?;
+                let port = config
+                    .port
+                    .filter(|&port| port > 0)
+                    .context("port is required")?;
+                let password = config
+                    .password
+                    .context("password is required")?
+                    .read(base)?;
+                ensure!(!password.is_empty(), "Trojan password is empty");
+                let transport =
+                    Egress::new(config.transport, &config.security, &server, base, resolver)?;
+                Ok(Self::Trojan(Box::new(TrojanOutbound {
+                    server,
+                    port,
+                    transport,
+                    password: trojan::password_key(&password),
+                })))
+            }
+            Protocol::Anytls => {
+                ensure!(
+                    matches!(config.transport, Transport::Raw)
+                        && matches!(config.security, Security::Tls { .. }),
+                    "AnyTLS requires its native TCP transport and TLS"
+                );
+                ensure!(
+                    config.uuid.is_none() && config.flow.is_none() && config.cipher.is_none(),
+                    "AnyTLS uses password authentication"
+                );
+                let server = config.server.context("server is required")?;
+                let port = config
+                    .port
+                    .filter(|&port| port > 0)
+                    .context("port is required")?;
+                let password = config
+                    .password
+                    .context("password is required")?
+                    .read(base)?;
+                let egress =
+                    Egress::new(config.transport, &config.security, &server, base, resolver)?;
+                Ok(Self::Anytls(Box::new(anytls::Client::new(
+                    server, port, egress, &password,
+                )?)))
+            }
+            Protocol::Vless => {
+                if config.flow.is_some() {
+                    ensure!(
+                        config.packet_encoding != Some(VlessPacketEncoding::Native),
+                        "Vision uses XUDP for UDP requests"
+                    );
+                }
+                let server = config.server.context("server is required")?;
+                let port = config
+                    .port
+                    .filter(|&port| port > 0)
+                    .context("port is required")?;
+                let uuid = config
+                    .uuid
+                    .context("uuid is required")?
+                    .read(base)?
+                    .parse()
+                    .context("invalid outbound UUID")?;
+                let encryption = config
+                    .encryption
+                    .as_ref()
+                    .map(|secret| {
+                        let value = secret.read(base)?;
+                        proxy_config::vless_encryption::EncryptionProfile::outbound(&value)?
+                            .map(vless::encryption::Client::from_profile)
+                            .transpose()
+                    })
+                    .transpose()?
+                    .flatten();
+                if config.flow.is_some() && encryption.is_none() {
+                    ensure!(
+                        matches!(config.transport, Transport::Raw)
+                            && !matches!(config.security, Security::None),
+                        "Vision requires VLESS Encryption or RAW with TLS or REALITY"
+                    );
+                }
+                let transport =
+                    Egress::new(config.transport, &config.security, &server, base, resolver)?;
+                let packet_encoding = config.packet_encoding.unwrap_or(if config.flow.is_some() {
+                    VlessPacketEncoding::Xudp
+                } else {
+                    VlessPacketEncoding::Native
+                });
+                let xudp_ids = (packet_encoding == VlessPacketEncoding::Xudp)
+                    .then(vless::xudp::SessionIds::new)
+                    .transpose()?;
+                let multiplex = multiplex_pool(config.multiplex.as_ref())?;
+                ensure!(
+                    multiplex.is_none() || config.flow.is_none(),
+                    "multiplex requires a VLESS account without Vision"
+                );
+                Ok(Self::Vless(Arc::new(VlessOutbound {
+                    server,
+                    port,
+                    uuid,
+                    transport,
+                    encryption,
+                    xudp_ids,
+                    flow: config.flow,
+                    multiplex,
+                })))
+            }
+        }
+    }
+}
+
+impl ProxyDial for RouteOutbound {
+    fn tcp(&self, target: Destination) -> BoxFuture<'_, Result<Stream>> {
+        Box::pin(async move { self.connect_tcp(&target).await })
+    }
+
+    fn udp(&self, target: Destination) -> BoxFuture<'_, Result<DatagramLink>> {
+        Box::pin(async move { self.connect_udp(&target, None).await })
+    }
+}
+
+fn multiplex_pool(settings: Option<&MultiplexOutbound>) -> Result<Option<mux::Pool>> {
+    settings
+        .filter(|settings| settings.enabled)
+        .map(mux::Pool::new)
+        .transpose()
+}
+
+fn quic_outbound(config: Outbound, base: &Path, resolver: NodeResolver) -> Result<quic::Client> {
+    quic::validate_transport(&config.transport)?;
+    let server = config.server.context("server is required")?;
+    let hops = config
+        .hysteria2
+        .as_ref()
+        .map(|settings| quic::PortHops::new(&settings.ports, settings.hop_interval.as_deref()))
+        .transpose()?
+        .flatten();
+    let port = hops
+        .as_ref()
+        .map(quic::PortHops::first_port)
+        .or(config.port)
+        .filter(|&port| port > 0)
+        .context("port is required")?;
+    let password = config
+        .password
+        .context("password is required")?
+        .read(base)?;
+    ensure!(!password.is_empty(), "password is empty");
+    let (controller, credentials, obfs) = if config.protocol == Protocol::Hysteria2 {
+        http::HeaderValue::from_str(&password).context("invalid Hysteria2 password")?;
+        let settings = config.hysteria2.unwrap_or_default();
+        let [send, receive] = settings.bandwidth.bytes_per_second()?;
+        let obfs = quic::read_obfs(settings.obfs.as_ref(), base)?;
+        (
+            proxy_config::Congestion::Bbr,
+            quic::Credentials::Hysteria2 {
+                password,
+                send,
+                receive,
+                hops,
+            },
+            obfs,
+        )
+    } else {
+        let settings = config.tuic.unwrap_or_default();
+        let uuid = config
+            .uuid
+            .context("uuid is required")?
+            .read(base)?
+            .parse()
+            .context("invalid TUIC UUID")?;
+        (
+            settings.congestion_control,
+            quic::Credentials::Tuic {
+                uuid,
+                password,
+                mode: settings.udp_relay_mode,
+            },
+            None,
+        )
+    };
+    quic::Client::new(
+        (server, port),
+        &config.security,
+        base,
+        controller,
+        credentials,
+        obfs,
+        resolver,
+    )
+}

@@ -1,0 +1,339 @@
+mod anytls;
+mod connections;
+mod datagrams;
+mod geodata;
+mod listeners;
+mod local;
+mod managed;
+mod mieru;
+mod mkcp;
+mod multiplex;
+mod passwords;
+mod quic;
+mod quic_transport;
+mod socks_udp;
+mod stream_udp;
+mod xudp;
+
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use panel_adapters::{AutoPanel, V2Board, V2Node};
+use proxy_config::{Config, RemoteConfig};
+use proxy_core::relay::BufferBudget;
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+
+use self::connections::Shared;
+
+pub struct Prepared {
+    shared: Arc<Shared>,
+    local: Vec<local::Prepared>,
+    panels: Vec<managed::Binding>,
+}
+
+pub async fn prepare(config: Config, path: &Path) -> Result<Prepared> {
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let duration = |value: &Option<String>, default| {
+        value
+            .as_deref()
+            .map_or(Ok(default), proxy_config::parse_duration)
+    };
+    let limits = &config.limits;
+    let max_connections = limits.max_connections.unwrap_or(65536);
+    ensure!(
+        max_connections > 0 && max_connections <= Semaphore::MAX_PERMITS,
+        "invalid limits.max_connections"
+    );
+    let budget = limits
+        .relay_buffer_budget
+        .as_deref()
+        .map_or(Ok(128 * 1024 * 1024), parse_bytes)
+        .context("limits.relay_buffer_budget")?;
+    let shared = Arc::new(Shared {
+        permits: Arc::new(Semaphore::new(max_connections)),
+        handshakes: Arc::new(Semaphore::new(max_connections.clamp(1, 2048))),
+        budget: BufferBudget::new(budget),
+        handshake: duration(&limits.handshake_timeout, Duration::from_secs(5))
+            .context("limits.handshake_timeout")?,
+        connect: duration(&limits.connect_timeout, Duration::from_secs(5))
+            .context("limits.connect_timeout")?,
+        idle: duration(&limits.idle_timeout, Duration::from_secs(300))
+            .context("limits.idle_timeout")?,
+        shutdown: CancellationToken::new(),
+    });
+    let mut panels = Vec::new();
+    for (name, remote) in config.remote_configs {
+        match remote {
+            RemoteConfig::V2node(binding) => {
+                let field = format!("remote_configs.{name}");
+                let token = binding
+                    .token
+                    .read(base)
+                    .with_context(|| format!("{field}.token"))?;
+                let identity = binding
+                    .tls
+                    .as_ref()
+                    .map(|tls| (base.join(&tls.cert_file), base.join(&tls.key_file)));
+                let panel = Arc::new(
+                    V2Node::new(&binding.url, token, identity)
+                        .with_context(|| format!("{field}.url"))?,
+                );
+                let max_staleness =
+                    duration(&binding.max_user_staleness, Duration::from_secs(30 * 60))?;
+                let origin = panel.origin();
+                for id in binding.node_ids {
+                    let name = format!("v2node/{name}/{id}");
+                    let geo_cache = geodata::cache_directory(path, "remote", &name);
+                    panels.push(managed::Binding {
+                        traffic_cache: managed::traffic_cache(path, &name, &origin),
+                        certificate_dir: managed::certificate_directory(path, &name, &origin),
+                        name,
+                        geo_cache,
+                        adapter: panel.clone(),
+                        id,
+                        max_staleness,
+                    });
+                }
+            }
+            RemoteConfig::Auto(binding) => {
+                let field = format!("remote_configs.{name}");
+                let token = binding
+                    .token
+                    .read(base)
+                    .with_context(|| format!("{field}.token"))?;
+                let identity = binding
+                    .tls
+                    .as_ref()
+                    .map(|tls| (base.join(&tls.cert_file), base.join(&tls.key_file)));
+                let panel = Arc::new(
+                    AutoPanel::new(
+                        &binding.url,
+                        token,
+                        binding.node_type.clone(),
+                        identity,
+                        binding.pull_interval,
+                        binding.push_interval,
+                    )
+                    .with_context(|| format!("{field}.url"))?,
+                );
+                let max_staleness =
+                    duration(&binding.max_user_staleness, Duration::from_secs(30 * 60))?;
+                let origin = panel.origin();
+                for id in binding.node_ids {
+                    let name = format!("auto/{name}/{id}");
+                    let geo_cache = geodata::cache_directory(path, "remote", &name);
+                    panels.push(managed::Binding {
+                        traffic_cache: managed::traffic_cache(path, &name, &origin),
+                        certificate_dir: managed::certificate_directory(path, &name, &origin),
+                        name,
+                        geo_cache,
+                        adapter: panel.clone(),
+                        id,
+                        max_staleness,
+                    });
+                }
+            }
+            RemoteConfig::V2board(binding) => {
+                let field = format!("remote_configs.{name}");
+                let token = binding
+                    .token
+                    .read(base)
+                    .with_context(|| format!("{field}.token"))?;
+                let identity = binding
+                    .tls
+                    .as_ref()
+                    .map(|tls| (base.join(&tls.cert_file), base.join(&tls.key_file)));
+                let panel = Arc::new(
+                    V2Board::new(
+                        &binding.url,
+                        token,
+                        &binding.node_type,
+                        identity,
+                        binding.pull_interval,
+                        binding.push_interval,
+                    )
+                    .with_context(|| format!("{field}.url"))?,
+                );
+                let max_staleness =
+                    duration(&binding.max_user_staleness, Duration::from_secs(30 * 60))?;
+                let origin = panel.origin();
+                for id in binding.node_ids {
+                    let name = format!("v2board/{name}/{id}");
+                    let geo_cache = geodata::cache_directory(path, "remote", &name);
+                    panels.push(managed::Binding {
+                        traffic_cache: managed::traffic_cache(path, &name, &origin),
+                        certificate_dir: managed::certificate_directory(path, &name, &origin),
+                        name,
+                        geo_cache,
+                        adapter: panel.clone(),
+                        id,
+                        max_staleness,
+                    });
+                }
+            }
+        }
+    }
+    let mut local = Vec::new();
+    for (name, file) in config.config_files {
+        let file = base.join(file);
+        let cache = geodata::cache_directory(path, "local", &name);
+        local.push(
+            local::prepare(&name, &file, &cache)
+                .await
+                .with_context(|| format!("config_files.{name} ({})", file.display()))?,
+        );
+    }
+    validate_listeners(&local)?;
+    Ok(Prepared {
+        shared,
+        local,
+        panels,
+    })
+}
+
+fn validate_listeners(sources: &[local::Prepared]) -> Result<()> {
+    let mut bindings = HashMap::<_, HashMap<SocketAddr, &str>>::new();
+    for (address, node) in sources.iter().flat_map(|source| &source.listeners) {
+        if address.port() == 0 {
+            continue;
+        }
+        let tcp = listeners::SocketKind::for_node(node) == listeners::SocketKind::Tcp;
+        let udp = !tcp || node.shadowsocks.is_some();
+        for (enabled, network) in [(tcp, "TCP"), (udp, "UDP")] {
+            if !enabled {
+                continue;
+            }
+            let addresses = bindings
+                .entry((network, address.is_ipv4(), address.port()))
+                .or_default();
+            let wildcard = if address.is_ipv4() {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                std::net::Ipv6Addr::UNSPECIFIED.into()
+            };
+            let conflict = if address.ip().is_unspecified() {
+                addresses.values().next()
+            } else {
+                addresses
+                    .get(address)
+                    .or_else(|| addresses.get(&SocketAddr::new(wildcard, address.port())))
+            };
+            if let Some(previous) = conflict {
+                anyhow::bail!(
+                    "{} and {previous} have conflicting {network} listeners on {address}",
+                    node.label
+                );
+            }
+            addresses.insert(*address, node.label.as_str());
+        }
+    }
+    Ok(())
+}
+
+fn parse_bytes(text: &str) -> Result<usize> {
+    let index = text
+        .find(|character: char| !character.is_ascii_digit())
+        .context("buffer budget needs a unit")?;
+    let n: usize = text[..index].parse()?;
+    let multiplier = match &text[index..] {
+        "KiB" => 1024,
+        "MiB" => 1024 * 1024,
+        "GiB" => 1024 * 1024 * 1024,
+        _ => anyhow::bail!("invalid buffer budget unit"),
+    };
+    let bytes = n
+        .checked_mul(multiplier)
+        .context("buffer budget overflow")?;
+    ensure!(
+        (16 * 1024..=Semaphore::MAX_PERMITS).contains(&bytes),
+        "invalid relay buffer budget"
+    );
+    Ok(bytes)
+}
+
+fn parse_speed(text: &str) -> Result<u32> {
+    Ok(text
+        .strip_suffix("Mbps")
+        .context("speed_limit expects Mbps")?
+        .parse()?)
+}
+
+pub async fn run(prepared: Prepared) -> Result<()> {
+    let mut bound = Vec::new();
+    let mut refreshes = Vec::new();
+    for source in prepared.local {
+        for (addr, node) in source.listeners {
+            let listener = listeners::Bound::bind(addr, &node)
+                .await
+                .with_context(|| format!("bind {} on {addr}", node.label))?;
+            let udp = match &node.shadowsocks {
+                Some(server) => {
+                    let listeners::Bound::Tcp(tcp) = &listener else {
+                        anyhow::bail!("Shadowsocks requires a TCP and UDP listener");
+                    };
+                    Some(
+                        server
+                            .bind_udp(tcp.local_addr()?)
+                            .await
+                            .with_context(|| format!("bind {} UDP on {addr}", node.label))?,
+                    )
+                }
+                None => None,
+            };
+            bound.push((listener, udp, node));
+        }
+        refreshes.extend(source.refresh);
+    }
+    if bound.is_empty() && prepared.panels.is_empty() {
+        log::warn!("no proxy listeners or remote configurations configured");
+    }
+
+    let shared = prepared.shared;
+    let mut tasks = Vec::new();
+    for (listener, udp, node) in bound {
+        let (_updates, state) = watch::channel(node);
+        if let Some(udp) = udp {
+            tasks.push(tokio::spawn(datagrams::serve(
+                udp,
+                state.clone(),
+                shared.clone(),
+                shared.shutdown.child_token(),
+            )));
+        }
+        tasks.push(tokio::spawn(listener.serve(
+            state,
+            shared.clone(),
+            shared.shutdown.child_token(),
+        )));
+    }
+    for binding in prepared.panels {
+        tasks.push(tokio::spawn(managed::run(binding, shared.clone())));
+    }
+    for (data, refresh) in refreshes {
+        tasks.push(tokio::spawn(refresh.run(data, shared.shutdown.clone())));
+    }
+    let signal = shutdown_signal().await;
+    shared.shutdown.cancel();
+    for task in tasks {
+        let _ = task.await;
+    }
+    signal?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}

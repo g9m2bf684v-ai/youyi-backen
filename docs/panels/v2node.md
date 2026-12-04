@@ -1,0 +1,119 @@
+# V2Node 接口
+
+从支持 V2Node 接口的面板同步节点和用户。在 `oxrift.yaml` 的 `remote_configs` 下为每个面板连接取一个名称，再填写 `interface: v2node`。
+
+首次部署可以通过 [Linux 一键安装](https://github.com/hajidishu/oxrift/blob/main/README.md#linux-一键安装)指定 `--interface v2node`，并传入面板地址、节点 ID 和通讯密钥。脚本会生成第一份面板配置。
+
+```yaml
+schema_version: 2
+
+remote_configs:
+  airport_a:  # “airport_a”为可自定义的面板连接名
+    interface: v2node  # 接口标识
+    url: "https://panel-a.example.net"
+    token: AIRPORT_A_NODE_TOKEN  # 替换为实际的面板密钥
+    node_ids: [12, 13]
+    max_user_staleness: "30m"
+
+  airport_b:  # “airport_b”为可自定义的面板连接名
+    interface: v2node
+    url: "https://panel-b.example.net"
+    token: AIRPORT_B_NODE_TOKEN  # 替换为此面板的实际密钥
+    node_ids: [12]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `interface` | 必填。使用 V2Node 接口时填写 `v2node`。 |
+| `url` | 必填。面板的 HTTPS 基础地址。 |
+| `token` | 必填。填写面板提供的节点通讯密钥。 |
+| `node_ids` | 必填。分配给本机的节点 ID 列表。每项是正整数，同一个连接内的 ID 唯一。不同面板可以有相同的节点 ID。 |
+| `max_user_staleness` | 可选。面板失联后，可使用上一次同步的用户列表接受新连接的时长，例如 `"30m"`。 |
+
+面板提供监听地址、端口、协议、传输、安全设置、路由、用户、限额和同步周期。后台按节点独立同步并向原面板上报。配置刷新失败时继续使用当前监听。用户数据超过时限后，该节点暂停接受新连接。面板确认撤销用户后，该用户的已有连接会关闭。
+
+面板 TLS 选择「自签名」时，Oxrift 会为节点生成证书。证书和私钥按节点保存在 `oxrift.yaml` 同目录下的 `.oxrift-cache/certificates/`，重启时复用。首次生成会记录文件路径和证书 SHA-256，文件含私钥，请妥善备份。要使用 TLS 域名验证，在面板填写和客户端一致的服务器名称。选择「自签名（面板下发）」时，Oxrift 使用面板提供的证书和私钥。
+
+流量批次保存在 `oxrift.yaml` 旁的 `.oxrift-cache/traffic/`。Oxrift 会重试确认未入账的批次。如果面板可能已接收但回执丢失，Oxrift 会保留 `*.unconfirmed.json` 供核对，并继续上报新流量。核对时按日志中的节点和文件定位批次，确认面板的入账情况后再补记或归档。
+
+正常停止时，尚未上报的流量会写入待发送批次，下次启动时继续上报。
+
+[Hysteria2](../inbounds/hysteria2.md) 从面板读取 TLS、Salamander 和上下行带宽。面板的 `up_mbps` 是服务端发送带宽，`down_mbps` 是服务端接收带宽。两项均为 `0` 时，shuv2b 会通知服务端忽略客户端带宽申报，使用 BBR。
+
+[TUIC](../inbounds/tuic.md) 从面板读取 TLS、拥塞控制和早期数据选项。面板节点的拥塞控制默认是 `cubic`。支持下发 Brutal 的面板可单独设定服务端的目标发送速率，对应客户端下载带宽，客户端仍使用订阅中的拥塞控制。改动对新建 QUIC 连接生效。Hysteria2 的密码和 TUIC 的 UUID、密码由面板用户凭据决定。两个协议都需要放行节点的 UDP 端口。
+
+[Mieru](../inbounds/mieru.md) 从面板读取 TCP 或 UDP、MTU 和用户提示设置。客户端使用面板数字用户 ID 作为用户名，用户 UUID 作为密码。面板节点使用单个监听端口和默认流量模式。
+
+[AnyTLS](../inbounds/anytls.md) 从面板读取 TLS 证书、私钥和填充方案。订阅中的用户 UUID 用作密码。放行节点的 TCP 端口即可承载 TCP 和 UDP 流量。
+
+[VMess](../inbounds/vmess.md) 使用面板用户的 UUID，通过 VMess AEAD 认证。[Trojan](../inbounds/trojan.md) 使用订阅中的用户 UUID 作为密码。
+
+支持下发 [mKCP](../transports/mkcp.md) 的面板可为 VLESS、VMess 和 Trojan 节点选择 `modern` 或 `legacy`。放行节点的 UDP 端口，并为客户端选择对应模式。修改模式、种子或包头后，需要重新建立 mKCP 连接。
+
+[Shadowsocks](../inbounds/shadowsocks.md) 支持经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022 AES。经典 AEAD 使用订阅中的用户 UUID 作为密码，AEAD-2022 AES 使用节点密钥和用户密钥。两种模式都按用户统计流量，在同一端口监听 TCP 和 UDP。
+
+普通 VLESS 和 VMess 节点可通过面板下发的 `oxrift_multiplex` 接受 [sing-mux](../multiplex.md#v2node-托管节点)。
+
+VLESS Encryption 在面板的节点设置中启用。加密模式、票据有效期、服务端填充和私钥随节点配置下发。客户端使用面板订阅中的配对参数。
+
+## 路由
+
+在面板「路由管理」创建 **Oxrift** 格式的策略，再通过节点原有的「路由组」绑定一份策略。下面的策略拒绝指定域名，其余流量直连。
+
+```yaml
+outbounds:
+  direct:  # 键名“direct”可自定义，协议值 direct 表示直连
+    protocol: direct
+  block:  # “block”为可自定义的出站名
+    protocol: reject
+
+routing:
+  rules:
+    - match:
+        domain_suffixes: ["ads.example.org"]
+      outbound: block
+  default_outbound: direct
+```
+
+| 策略字段 | 配置文档 |
+| --- | --- |
+| `outbounds` | [出站通用字段及各协议](../outbounds/README.md)。面板出站凭据直接填写，TLS 使用内置根证书验证。 |
+| `routing` | [路由匹配与默认出站](../routing.md)。 |
+| `dns` | 可选，见下方[面板 DNS](#dns)。 |
+
+同一节点可以同时绑定原版 v2node 使用的 Xray 规则，两个后端各自拉取匹配的格式。无路由绑定时默认直连。策略刷新成功后用于新的转发连接，刷新失败时继续使用上一份有效策略。遇到 HTTP 409 时检查节点是否绑定了恰好一份 Oxrift 策略。
+
+## Geo 路由
+
+节点配置请求带有 `geodata_format=oxrift-v2`。支持该格式的面板在 `oxrift_routing` 中下发 `geodata`，与 `outbounds`、`routing` 和 `dns` 同级。下面的片段配置 GeoSite 数据源。
+
+```yaml
+geodata:
+  geosite:
+    url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+  refresh_interval: "24h"
+```
+
+| 策略字段 | 配置文档 |
+| --- | --- |
+| `geodata` | [Geo 数据源](../geodata.md)，面板填写 URL，可选 `sha256`。 |
+| `routing.rules[].match` | [Geo 分类匹配](../geodata.md)，填写 `geosite`、`geoip` 或 `source_geoip`。 |
+
+节点分别缓存各自的数据源。缓存缺少当前策略引用的分类时，Oxrift 会尝试刷新对应的数据源，然后再次校验。加载和校验通过后才切换策略。面板需要支持下发数据源才能为节点使用 Geo 规则。
+
+## DNS
+
+在面板的 Oxrift 路由策略中，把 `dns` 写在 `routing` 和 `outbounds` 同一级。字段同 [DNS 配置](../dns.md)。
+
+```yaml
+dns:
+  default_nameserver: office
+  nameserver:
+    office: "udp://192.0.2.53:53"  # “office”为可自定义的上游名
+```
+
+节点从支持托管 DNS 的面板收到 `dns` 时，使用该段配置解析目标和代理节点地址。上游的 `via` 引用同一份策略里的出站。每个托管节点使用自己的 DNS 缓存。省略或移除 `dns` 时，节点使用系统解析器。各面板连接的配置相互独立。
+
+DNS 随路由和出站一起校验并更新。新的连接和 UDP 会话使用更新后的配置，已建立的会话继续使用建立时的配置。
+
+同时部署手动节点时，在 `oxrift.yaml` 添加 [`config_files`](../configuration.md) 条目。每个本地文件使用自己的路由、DNS 和 Geo 数据源。
