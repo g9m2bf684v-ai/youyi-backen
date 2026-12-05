@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Node, Panel, PanelFuture, PemIdentity, TrafficError, Update, UserList,
+    Node, Panel, PanelFuture, PemIdentity, TrafficError, Update, UserList, body_cache::BodyCache,
     identity::LocalIdentity,
 };
 
@@ -42,6 +42,7 @@ pub struct V2Board {
     identity: Option<LocalIdentity>,
     pull_interval: Duration,
     push_interval: Duration,
+    bodies: BodyCache,
 }
 
 impl V2Board {
@@ -97,6 +98,7 @@ impl V2Board {
             identity: identity_files.map(|(cert, key)| LocalIdentity::new(cert, key)),
             pull_interval: Duration::from_secs(pull_interval.unwrap_or(DEFAULT_PULL.as_secs())),
             push_interval: Duration::from_secs(push_interval.unwrap_or(DEFAULT_PUSH.as_secs())),
+            bodies: BodyCache::default(),
         })
     }
 
@@ -116,7 +118,13 @@ impl V2Board {
         ]))
     }
 
-    async fn get(&self, id: u64, path: &str, etag: Option<&str>) -> Result<Update<Value>> {
+    async fn get(
+        &self,
+        id: u64,
+        path: &str,
+        etag: Option<&str>,
+        dedupe: bool,
+    ) -> Result<Update<Value>> {
         let mut request = self.request(id, Method::GET, path)?;
         if let Some(tag) = etag {
             // Classic panels echo the ETag verbatim, including the quotes.
@@ -137,8 +145,11 @@ impl V2Board {
             .get(header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let value: Value = serde_json::from_slice(&read_body(response).await?)
-            .context("invalid panel JSON")?;
+        let body = read_body(response).await?;
+        if dedupe && self.bodies.unchanged(id, path, &body) {
+            return Ok(Update::Unchanged);
+        }
+        let value: Value = serde_json::from_slice(&body).context("invalid panel JSON")?;
         let value = unwrap_data(value);
         if let Some(message) = panel_failure(&value) {
             bail!("panel rejected node {id}: {message}");
@@ -216,13 +227,11 @@ impl Panel for V2Board {
                 Some(identity) => Some(identity.snapshot().await?),
                 None => None,
             };
-            // A renewed certificate must not be hidden behind a 304.
-            let conditional = if snapshot.as_ref().is_some_and(|s| s.changed) {
-                None
-            } else {
-                etag
-            };
-            match self.get(id, CONFIG, conditional).await? {
+            // A renewed certificate must not be hidden behind a 304 or an
+            // unchanged body.
+            let refresh = snapshot.as_ref().is_some_and(|s| s.changed);
+            let conditional = if refresh { None } else { etag };
+            match self.get(id, CONFIG, conditional, !refresh).await? {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => {
                     let pem = snapshot
@@ -247,7 +256,7 @@ impl Panel for V2Board {
 
     fn users<'a>(&'a self, id: u64, etag: Option<&'a str>) -> PanelFuture<'a, Update<UserList>> {
         Box::pin(async move {
-            match self.get(id, USERS, etag).await? {
+            match self.get(id, USERS, etag, true).await? {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => {
                     let users = value

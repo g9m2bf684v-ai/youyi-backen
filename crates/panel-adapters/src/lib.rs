@@ -1,4 +1,5 @@
 mod auto;
+mod body_cache;
 mod identity;
 mod legacy;
 mod v2board;

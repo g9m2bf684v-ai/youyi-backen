@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     Node, NodeProtocol, NodeSecurity, Panel, PanelFuture, RoutingPolicy, TrafficError, Update,
-    UserList, identity::LocalIdentity, legacy,
+    UserList, body_cache::BodyCache, identity::LocalIdentity, legacy,
 };
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -31,6 +31,7 @@ pub struct V2Node {
     token: String,
     client: Client,
     identity: Option<LocalIdentity>,
+    bodies: BodyCache,
 }
 
 impl V2Node {
@@ -69,6 +70,7 @@ impl V2Node {
             token,
             client,
             identity: identity_files.map(|(cert, key)| LocalIdentity::new(cert, key)),
+            bodies: BodyCache::default(),
         })
     }
 
@@ -87,6 +89,7 @@ impl V2Node {
         path: &str,
         etag: Option<&str>,
         msgpack: bool,
+        dedupe: bool,
     ) -> Result<Update<T>> {
         let mut request = self.request(id, Method::GET, path)?;
         if path == CONFIG {
@@ -130,6 +133,9 @@ impl V2Node {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.contains("msgpack"));
         let body = read_body(response).await?;
+        if dedupe && self.bodies.unchanged(id, path, &body) {
+            return Ok(Update::Unchanged);
+        }
         let value = if body.len() > INLINE_DECODE_LIMIT {
             tokio::task::spawn_blocking(move || decode(&body, is_msgpack)).await??
         } else {
@@ -276,12 +282,12 @@ impl Panel for V2Node {
                 Some(identity) => Some(identity.snapshot().await?),
                 None => None,
             };
-            let conditional = if snapshot.as_ref().is_some_and(|s| s.changed) {
-                None
-            } else {
-                etag
-            };
-            match self.get::<NodeResponse>(id, CONFIG, conditional, false).await? {
+            let refresh = snapshot.as_ref().is_some_and(|s| s.changed);
+            let conditional = if refresh { None } else { etag };
+            match self
+                .get::<NodeResponse>(id, CONFIG, conditional, false, !refresh)
+                .await?
+            {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => {
                     let mut value = value;
@@ -313,7 +319,7 @@ impl Panel for V2Node {
 
     fn users<'a>(&'a self, id: u64, etag: Option<&'a str>) -> PanelFuture<'a, Update<UserList>> {
         Box::pin(async move {
-            match self.get::<UserResponse>(id, USERS, etag, true).await? {
+            match self.get::<UserResponse>(id, USERS, etag, true, true).await? {
                 Update::Unchanged => Ok(Update::Unchanged),
                 Update::Changed { value, etag } => {
                     let mut specs = Vec::with_capacity(value.users.len());
