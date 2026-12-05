@@ -623,10 +623,14 @@ impl NodeResponse {
             }
             _ => bail!("unsupported managed node protocol"),
         };
-        ensure!(
-            self.protocol == "vless" || self.flow.as_deref().is_none_or(str::is_empty),
-            "flow requires VLESS"
-        );
+        // A panel row keeps its `flow` value after the protocol is switched
+        // away from VLESS. v2node ignores it in that case; do the same instead
+        // of refusing to start the node.
+        if self.protocol != "vless"
+            && let Some(flow) = self.flow.as_deref().filter(|flow| !flow.is_empty())
+        {
+            log::warn!("ignoring flow {flow:?} on a {} node", self.protocol);
+        }
         ensure!(self.server_port > 0, "managed listener port is zero");
         ensure!(
             self.base_config.pull_interval > 0 && self.base_config.push_interval > 0,
@@ -973,6 +977,19 @@ mod tests {
             }
             proxy_config::DnsNameserver::WithOutbound(_) => panic!("unexpected options"),
         }
+    }
+
+    #[test]
+    fn stray_flow_on_a_non_vless_node_is_ignored() {
+        let mut value = vless_tls();
+        value["protocol"] = serde_json::json!("hysteria2");
+        value["flow"] = serde_json::json!("xtls-rprx-vision");
+        value["network"] = serde_json::json!("udp");
+        let node = decode_node(value).expect("hysteria2 with a leftover flow");
+        assert!(matches!(
+            node.protocol,
+            NodeProtocol::Hysteria2 { .. }
+        ));
     }
 
     #[test]
