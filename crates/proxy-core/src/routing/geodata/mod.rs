@@ -51,7 +51,7 @@ impl fmt::Display for MissingCategory {
 impl std::error::Error for MissingCategory {}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Category {
+pub(crate) struct Category {
     kind: Kind,
     code: String,
     attributes: Vec<String>,
@@ -123,6 +123,16 @@ impl GeoData {
 
     pub(super) fn snapshot(&self) -> arc_swap::Guard<Arc<Snapshot>> {
         self.current.load()
+    }
+
+    /// Resolve a GeoSite category for a DNS rule. The category handle stays
+    /// valid across database refreshes because matching reads the snapshot.
+    pub(crate) fn resolve_site(&self, name: &str) -> Result<Arc<Category>> {
+        self.resolve(Kind::Site, name)
+    }
+
+    pub(crate) fn matches_site(&self, category: &Category, domain: &str) -> bool {
+        self.snapshot().domain(category, domain)
     }
 
     pub(super) fn resolve(&self, kind: Kind, selector: &str) -> Result<Arc<Category>> {

@@ -649,6 +649,13 @@ fn normalize(
         .filter(|port| *port > 0.0 && *port < u16::MAX as f64)
         .context("panel did not send a valid server_port")? as u64;
 
+    // Classic panels that expose routing send the same Xray `routes` array as
+    // the V2Node API. Pass it through so the `dns` action is not lost.
+    let routes = get(&value, &["routes"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
     let normalized = json!({
         "protocol": node_type,
         "cipher": cipher,
@@ -688,7 +695,7 @@ fn normalize(
             "push_interval": push_interval,
             "node_report_min_traffic": 0,
         },
-        "routes": [],
+        "routes": routes,
     });
     let node = super::v2node::decode_node(normalized)?;
     if node_type == "shadowsocks"

@@ -34,7 +34,7 @@ dns:
 | `direct_nameserver` | 可选。直连目标未命中 DNS 规则时使用的上游，默认继承 `default_nameserver`。 |
 | `bootstrap_nameserver` | 可选。解析 DNS 上游自身的域名。填写以 IP 为主机的 `udp://` 或 `tcp://` 地址列表，按顺序尝试。省略时使用系统解析器。 |
 | `hosts` | 可选。按完整域名指定一个或多个 IPv4 或 IPv6 地址。也可用于代理节点和 DNS 上游的域名。 |
-| `rules` | 可选。普通查询从上到下匹配，使用第一条命中规则的 `nameserver`。支持 `domains`、`domain_suffixes`、`domain_keywords`、`domain_wildcards` 和 `domain_regexes`，写法见[路由匹配条件](routing.md#匹配条件)。 |
+| `rules` | 可选。普通查询从上到下匹配，使用第一条命中规则的 `nameserver`；规则同时写 `nameservers` 时按顺序尝试多个上游。支持 `domains`、`domain_suffixes`、`domain_keywords`、`domain_wildcards`、`domain_regexes` 和 `geosite`，写法见[路由匹配条件](routing.md#匹配条件)。 |
 | `cache.max_entries` | 当前 DNS 配置的缓存上限，默认 `4096`，最大 `65536`。填 `0` 可关闭 Oxrift 缓存。同一个上游的 A 和 AAAA 各占一条，按 DNS 响应的 TTL 过期，最长保留一天。 |
 
 ## 上游地址
@@ -70,6 +70,41 @@ dns:
 | --- | --- |
 | `address` | 必填，填写上表列出的 DNS 地址。 |
 | `via` | 可选，引用同一份配置的[出站键](outbounds/README.md)。 |
+
+## 多个上游
+
+一条 DNS 规则可以写 `nameserver`（单个上游）或 `nameservers`（列表），两者只能选一个。列表按顺序尝试：前一个上游查询失败或没有返回地址时，使用下一个，适合面板把多个 DNS 服务器写在同一个规则里。
+
+```yaml
+dns:
+  default_nameserver: public
+  nameserver:
+    public: "udp://192.0.2.53:53"
+    backup: "udp://198.51.100.53:53"
+    office: "https://dns.example.net/dns-query"
+  rules:
+    - domain_suffixes: ["office.example.org"]
+      nameservers: [office, backup]  # office 无应答时改用 backup
+```
+
+## GeoSite 条件
+
+规则可用 `geosite` 引用 GeoSite 分类，需同时配置 `geodata.geosite`；分类缺失或数据源未配置时该条规则无法生效，日志会给出对应错误。域名列表和 `geosite` 之间是“或”的关系：命中任意一项即使用该规则的上游。
+
+```yaml
+geodata:
+  geosite:
+    url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+
+dns:
+  default_nameserver: public
+  nameserver:
+    public: "udp://192.0.2.53:53"
+    media: "udp://203.0.113.53:53"
+  rules:
+    - geosite: ["netflix"]
+      nameserver: media
+```
 
 ## 什么时候解析
 

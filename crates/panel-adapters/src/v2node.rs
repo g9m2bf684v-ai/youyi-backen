@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     Node, NodeProtocol, NodeSecurity, Panel, PanelFuture, RoutingPolicy, TrafficError, Update,
-    UserList, identity::LocalIdentity,
+    UserList, identity::LocalIdentity, legacy,
 };
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -136,6 +136,43 @@ impl V2Node {
             decode(&body, is_msgpack)?
         };
         Ok(Update::Changed { value, etag })
+    }
+
+    /// Fetch the node config without the Oxrift format parameters.
+    ///
+    /// Panels that only include `routes` in their default response would
+    /// otherwise hide the legacy Xray rules (including the `dns` action) from
+    /// this adapter. A failure is not fatal: the node keeps the rules it had.
+    async fn legacy_routes(&self, id: u64) -> Vec<Value> {
+        let result = async {
+            let response = self
+                .request(id, Method::GET, CONFIG)?
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            ensure!(
+                response.status().is_success(),
+                "panel returned HTTP {}",
+                response.status()
+            );
+            let body = read_body(response).await?;
+            let value: Value = decode(&body, false)?;
+            Ok::<_, anyhow::Error>(
+                value
+                    .get("routes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }
+        .await;
+        match result {
+            Ok(routes) => routes,
+            Err(error) => {
+                log::warn!("node {id}: legacy route query failed: {error:#}");
+                Vec::new()
+            }
+        }
     }
 
     async fn post<T: Serialize>(&self, id: u64, path: &str, value: &T) -> Result<(), TrafficError> {
@@ -256,6 +293,13 @@ impl Panel for V2Node {
                             snapshot.pem.certificate.clone(),
                             snapshot.pem.private_key.clone(),
                         )?;
+                    }
+                    // A panel that answers the Oxrift format may omit the
+                    // legacy `routes` array; ask once for the default shape so
+                    // the DNS action keeps working. Only done when the node
+                    // config actually changed.
+                    if value.routes.is_empty() && value.oxrift_routing.is_some() {
+                        value.routes = self.legacy_routes(id).await;
                     }
                     let node = value.decode()?;
                     if let (Some(identity), Some(snapshot)) = (&self.identity, &snapshot) {
@@ -473,7 +517,10 @@ fn decode_anytls_padding(value: Value) -> Result<Option<String>> {
 }
 
 impl NodeResponse {
-    fn decode(self) -> Result<Node> {
+    fn decode(mut self) -> Result<Node> {
+        // Legacy Xray rules still carry the panel's DNS action even when an
+        // Oxrift policy is assigned; merge them instead of rejecting them.
+        let routing = legacy::LegacyRoutes::parse(&self.routes).apply(self.oxrift_routing.take());
         ensure!(
             self.protocol == "tuic" || self.oxrift_tuic.is_none(),
             "oxrift_tuic requires TUIC"
@@ -579,10 +626,6 @@ impl NodeResponse {
         ensure!(
             self.protocol == "vless" || self.flow.as_deref().is_none_or(str::is_empty),
             "flow requires VLESS"
-        );
-        ensure!(
-            self.routes.is_empty(),
-            "panel returned legacy Xray routes; assign an Oxrift routing policy"
         );
         ensure!(self.server_port > 0, "managed listener port is zero");
         ensure!(
@@ -739,7 +782,7 @@ impl NodeResponse {
             security,
             protocol,
             multiplex: self.oxrift_multiplex,
-            routing: self.oxrift_routing,
+            routing,
             pull_interval: Duration::from_secs(self.base_config.pull_interval),
             push_interval: Duration::from_secs(self.base_config.push_interval),
             report_min_bytes: self
@@ -908,5 +951,37 @@ mod tests {
             node.security,
             NodeSecurity::Tls(TlsIdentity::SelfSigned { .. })
         ));
+    }
+
+    #[test]
+    fn legacy_dns_route_becomes_a_panel_dns_rule() {
+        let mut value = vless_tls();
+        value["routes"] = serde_json::json!([
+            {"id": 1, "match": ["domain:ads.example.org"], "action": "block"},
+            {"id": 2, "match": ["domain:netflix.com"], "action": "dns", "action_value": "8.8.8.8"},
+        ]);
+        let node = decode_node(value).unwrap();
+        let policy = node.routing.expect("routing policy");
+        let dns = policy.dns.expect("dns config");
+        assert_eq!(dns.default_nameserver, "system");
+        assert_eq!(dns.rules.len(), 1);
+        assert_eq!(dns.rules[0].domain_suffixes, vec!["netflix.com"]);
+        assert_eq!(dns.rules[0].nameservers, vec!["panel_0"]);
+        match dns.nameserver.get("panel_0").expect("nameserver") {
+            proxy_config::DnsNameserver::Address(address) => {
+                assert_eq!(address, "udp://8.8.8.8:53")
+            }
+            proxy_config::DnsNameserver::WithOutbound(_) => panic!("unexpected options"),
+        }
+    }
+
+    #[test]
+    fn legacy_routes_without_dns_still_start_the_node() {
+        let mut value = vless_tls();
+        value["routes"] = serde_json::json!([
+            {"id": 1, "match": ["domain:ads.example.org"], "action": "block"},
+        ]);
+        let node = decode_node(value).unwrap();
+        assert!(node.routing.is_none());
     }
 }

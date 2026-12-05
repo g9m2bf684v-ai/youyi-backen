@@ -144,7 +144,35 @@ Panel gửi: cổng, network (`tcp`, `ws`, `grpc`, `h2`, `httpupgrade`, `kcp`,
 Gọi `/api/v2/server/config` + `/api/v1/server/UniProxy/user|push|alive` với
 `node_type=v2node`. Panel quyết định protocol/TLS/routing/DNS.
 
-### 4.3 Cấu hình sinh ra
+### 4.3 DNS theo quy tắc (指定DNS服务器进行解析)
+
+Youyi đọc trực tiếp mảng `routes` mà panel gửi xuống (cả UniProxy lẫn V2Node) và
+chuyển quy tắc có `action` = `dns` thành `dns.rules` nội bộ. Tên miền khớp
+`match` sẽ được phân giải bằng đúng DNS server trong `action_value`; tên miền
+không khớp vẫn dùng DNS mặc định (system) hoặc `direct_nameserver` của policy.
+
+`action_value` nhận các dạng panel thường lưu:
+
+| Giá trị | Cách hiểu |
+| --- | --- |
+| `1.1.1.1` | UDP DNS, cổng 53 |
+| `8.8.8.8:53` | UDP DNS, cổng chỉ định |
+| `tcp://1.1.1.1`, `tls://dot.example.org` | DNS qua TCP hoặc DoT |
+| `https://dns.google/dns-query` | DoH |
+| `https+local://doh.pub/dns-query` | DoH (bỏ hậu tố `+local`) |
+| `1.1.1.1,8.8.8.8` | Nhiều upstream, thử lần lượt khi server trước không trả lời |
+| `localhost`, `system` | DNS của hệ điều hành |
+
+Các tiền tố `match` được hỗ trợ: `domain:` (mặc định), `full:`, `keyword:`,
+`regexp:`, `geosite:`. `geosite:` cần panel cấp thêm `geodata.geosite`; nếu
+không có, quy tắc đó được bỏ qua kèm cảnh báo trong log. Các action khác
+(`block`, `route`, `default_out`...) không có tương đương Oxrift nên vẫn cần
+khai báo lại trong policy Oxrift; Youyi ghi log một lần mỗi lần đồng bộ.
+
+Quy tắc DNS được cập nhật cùng lúc với cấu hình node: kết nối đang chạy giữ
+DNS cũ, kết nối mới dùng DNS mới, không cần restart.
+
+### 4.4 Cấu hình sinh ra
 
 ```yaml
 schema_version: 2
@@ -301,6 +329,7 @@ bash /tmp/youyi.sh install --local-binary=/root/youyi.backup ... (các tham số
 | Client TLS lỗi cert | Cert self-signed hoặc sai SNI; dùng cert thật hoặc REALITY |
 | Node không online | `youyi log -f`; kiểm tra port/firewall, node đã gán server |
 | Đổi cert không có hiệu lực | Chờ chu kỳ poll hoặc kiểm tra lại đường dẫn trong `config.yaml` |
+| Quy tắc `指定DNS服务器进行解析` không có tác dụng | `youyi log -f` xem cảnh báo `ignoring legacy ...`; kiểm tra `action_value` có dạng được hỗ trợ, và với `geosite:` phải có `geodata` |
 
 Log hữu ích:
 

@@ -83,6 +83,12 @@ routing:
 
 同一节点可以同时绑定原版 v2node 使用的 Xray 规则，两个后端各自拉取匹配的格式。无路由绑定时默认直连。策略刷新成功后用于新的转发连接，刷新失败时继续使用上一份有效策略。遇到 HTTP 409 时检查节点是否绑定了恰好一份 Oxrift 策略。
 
+### 指定 DNS 服务器进行解析
+
+面板「路由管理」中的原版 Xray 规则会一并读取：`action` 为 `dns`（面板显示“指定DNS服务器进行解析”）的规则转换成 `dns.rules`，命中的域名改用 `action_value` 中的上游解析，未命中的域名继续使用 `direct_nameserver` 或系统解析器。`action_value` 支持 `1.1.1.1`、`8.8.8.8:53`、`tcp://`、`tls://`、`https://…/dns-query`、`https+local://…` 以及逗号分隔的多个上游（按顺序尝试）。
+
+`match` 支持 `domain:`（默认）、`full:`、`keyword:`、`regexp:` 和 `geosite:`；`geosite:` 需要面板同时下发 `geodata`。其他原版动作（`block`、`route` 等）没有 Oxrift 的等价形式，仍要在 Oxrift 策略里重建，节点日志会按动作类型提示一次。面板返回 Oxrift 格式时如果省略了 `routes`，节点会在配置更新时额外请求一次默认格式以取得这些 DNS 规则。
+
 ## Geo 路由
 
 节点配置请求带有 `geodata_format=oxrift-v2`。支持该格式的面板在 `oxrift_routing` 中下发 `geodata`，与 `outbounds`、`routing` 和 `dns` 同级。下面的片段配置 GeoSite 数据源。

@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use hickory_proto::rr::Name;
 use proxy_config::{Dns, DnsNameserver, Outbound, Protocol};
 
-use crate::routing::matcher::DomainMatcher;
+use crate::routing::{
+    geodata::{Category, GeoData},
+    matcher::DomainMatcher,
+};
 
 use super::upstream::{Connectors, Endpoint, Upstream, domain_name};
 
@@ -14,8 +17,9 @@ pub(super) struct Settings {
     pub direct: usize,
     pub bootstrap: Vec<Endpoint>,
     pub hosts: BTreeMap<Name, Arc<[IpAddr]>>,
-    pub rules: Vec<(DomainMatcher, usize)>,
+    pub rules: Vec<(RuleMatcher, Vec<usize>)>,
     pub connectors: Connectors,
+    pub geo: Option<Arc<GeoData>>,
 }
 
 pub(super) struct Nameserver {
@@ -24,8 +28,30 @@ pub(super) struct Nameserver {
     pub via: Option<String>,
 }
 
+/// A DNS rule condition. The domain lists and the GeoSite categories are
+/// alternatives: a name matches the rule when any of them matches.
+pub(super) struct RuleMatcher {
+    domains: DomainMatcher,
+    sites: Vec<Arc<Category>>,
+}
+
+impl RuleMatcher {
+    pub(super) fn matches(&self, domain: &str, geo: Option<&GeoData>) -> bool {
+        if !self.domains.is_empty() && self.domains.matches(domain) {
+            return true;
+        }
+        self.sites
+            .iter()
+            .any(|site| geo.is_some_and(|geo| geo.matches_site(site, domain)))
+    }
+}
+
 impl Settings {
-    pub(super) fn new(config: Dns, outbounds: &BTreeMap<String, Outbound>) -> Result<Self> {
+    pub(super) fn new(
+        config: Dns,
+        outbounds: &BTreeMap<String, Outbound>,
+        geodata: Option<Arc<GeoData>>,
+    ) -> Result<Self> {
         ensure!(
             !config.nameserver.is_empty(),
             "nameserver must contain at least one entry"
@@ -97,18 +123,8 @@ impl Settings {
             .into_iter()
             .enumerate()
             .map(|(index, rule)| {
-                let compile = || {
-                    let matcher = DomainMatcher::new(
-                        rule.domains,
-                        rule.domain_suffixes,
-                        rule.domain_keywords,
-                        rule.domain_wildcards,
-                        rule.domain_regexes,
-                    )?;
-                    ensure!(!matcher.is_empty(), "rule requires a domain condition");
-                    Ok((matcher, resolve(&rule.nameserver).context("nameserver")?))
-                };
-                compile().with_context(|| format!("rules[{index}]"))
+                compile_rule(rule, geodata.as_deref(), &resolve)
+                    .with_context(|| format!("rules[{index}]"))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -119,8 +135,55 @@ impl Settings {
             hosts,
             rules,
             connectors,
+            geo: geodata,
         })
     }
+}
+
+fn compile_rule(
+    rule: proxy_config::DnsRule,
+    geodata: Option<&GeoData>,
+    resolve: &impl Fn(&str) -> Result<usize>,
+) -> Result<(RuleMatcher, Vec<usize>)> {
+    ensure!(
+        rule.nameserver.is_none() || rule.nameservers.is_empty(),
+        "use either nameserver or nameservers"
+    );
+    let names = match rule.nameserver {
+        Some(name) => vec![name],
+        None => rule.nameservers,
+    };
+    ensure!(!names.is_empty(), "rule requires a nameserver");
+    let mut ids = Vec::with_capacity(names.len());
+    for name in &names {
+        let id = resolve(name).context("nameserver")?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let domains = DomainMatcher::new(
+        rule.domains,
+        rule.domain_suffixes,
+        rule.domain_keywords,
+        rule.domain_wildcards,
+        rule.domain_regexes,
+    )?;
+    let sites = rule
+        .geosite
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let geodata = geodata.context("geosite requires geodata.geosite")?;
+            geodata
+                .resolve_site(name)
+                .with_context(|| format!("geosite[{index}]"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !domains.is_empty() || !sites.is_empty(),
+        "rule requires a domain condition"
+    );
+    Ok((RuleMatcher { domains, sites }, ids))
 }
 
 impl Nameserver {

@@ -49,7 +49,14 @@ pub struct DnsRule {
     pub domain_wildcards: Vec<String>,
     #[serde(default)]
     pub domain_regexes: Vec<String>,
-    pub nameserver: String,
+    /// GeoSite categories; requires `geodata.geosite` with the same categories.
+    #[serde(default)]
+    pub geosite: Vec<String>,
+    pub nameserver: Option<String>,
+    /// Upstreams tried in order when the first one cannot answer. Use either
+    /// this field or `nameserver`.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

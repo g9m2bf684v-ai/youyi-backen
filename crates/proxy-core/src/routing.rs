@@ -152,7 +152,7 @@ impl Router {
         base: &Path,
         geodata: &Arc<GeoData>,
     ) -> Result<Self> {
-        let resolver = Resolver::new(dns, &outbounds)?;
+        let resolver = Resolver::new(dns, &outbounds, Some(Arc::clone(geodata)))?;
         let mut router = Self::new(routes, outbounds, base, resolver, geodata)?;
         let proxy = router
             .resolver

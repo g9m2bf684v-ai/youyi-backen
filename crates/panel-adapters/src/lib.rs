@@ -1,5 +1,6 @@
 mod auto;
 mod identity;
+mod legacy;
 mod v2board;
 mod v2node;
 
