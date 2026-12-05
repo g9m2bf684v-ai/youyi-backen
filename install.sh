@@ -22,7 +22,7 @@
 #
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.5"
+SCRIPT_VERSION="1.0.6"
 DEFAULT_REPO="g9m2bf684v-ai/youyi-backen"
 
 CONF_DIR="${YOUYI_CONF_DIR:-/etc/youyi}"
