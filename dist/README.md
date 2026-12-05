@@ -5,7 +5,7 @@ hoặc release cũ hơn installer. Đây cũng là nguồn cập nhật cho các
 `youyi update` cũ.
 
 - `youyi-linux-amd64`, `youyi-linux-arm64`: build tĩnh musl từ đúng commit
-  `chore: release 1.0.4`, `strip` + LTO.
+  `chore: release 1.0.5`, `strip` + LTO.
 - `SHA256SUMS`: dùng bởi `install.sh` để xác thực.
 
 Khi phát hành phiên bản mới, cập nhật hai binary này cùng release để
