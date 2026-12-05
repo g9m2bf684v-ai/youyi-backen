@@ -527,7 +527,8 @@ resolve_latest_tag() {
     local effective
     effective=$(curl -fsSL --retry 2 --connect-timeout 10 -o /dev/null \
         -w '%{url_effective}' "$(with_mirror "https://github.com/$REPO/releases/latest")" 2>/dev/null) || return 1
-    [[ "$effective" =~ /tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    # Repositories tag releases either "1.2.3" or "v1.2.3"; accept both.
+    [[ "$effective" =~ /tag/(v?[0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
     printf '%s' "${BASH_REMATCH[1]}"
 }
 
@@ -604,15 +605,21 @@ stage_binary() {
             TAG=""
         fi
         if [[ -n "$TAG" ]]; then
-            TAG=${TAG#v}
-            TAG="v${TAG}"
-            base="https://github.com/$REPO/releases/download/$TAG"
-            log "Downloading $asset from release $TAG"
-            if stage_asset "$base/$asset" "$base/SHA256SUMS" "$dest"; then
-                check_binary "$dest" >/dev/null
-                printf '%s' "$dest"
-                return 0
-            fi
+            # Try the tag as published first, then the alternate v-prefix.
+            local candidates=("$TAG") tag
+            case "$TAG" in
+                v*) candidates+=("${TAG#v}") ;;
+                *) candidates+=("v${TAG}") ;;
+            esac
+            for tag in "${candidates[@]}"; do
+                base="https://github.com/$REPO/releases/download/$tag"
+                log "Downloading $asset from release $tag"
+                if stage_asset "$base/$asset" "$base/SHA256SUMS" "$dest"; then
+                    check_binary "$dest" >/dev/null
+                    printf '%s' "$dest"
+                    return 0
+                fi
+            done
             warn "Release $TAG is unavailable; trying the prebuilt binaries under dist/ on main"
         fi
     fi

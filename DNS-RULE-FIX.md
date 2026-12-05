@@ -191,9 +191,10 @@ cargo build --locked --release -p oxrift
 ```
 
 `Cargo.toml` đã đặt `opt-level = 3`, `lto = true`, `codegen-units = 1`,
-`strip = true`. Bản build kiểm chứng trên máy phát triển (macOS arm64) cho ra
-`youyi` 16 MB, `youyi 1.0.2`, kèm trong gói tại `dist/youyi-macos-arm64`. CI (`.github/workflows`) build `youyi-linux-amd64` và
-`youyi-linux-arm64`; **các tệp trong `dist/` của bản zip gốc là build cũ trước
-bản vá và đã được loại bỏ khỏi gói bàn giao** — hãy chạy CI (hoặc build trên
-Linux) rồi cập nhật `dist/` + `SHA256SUMS` trước khi phát hành, vì `install.sh`
-có thể tải binary từ `dist/` trên nhánh `main`.
+`strip = true`. Bản 1.0.4 build bằng `cargo zigbuild` cho hai target tĩnh
+`x86_64-unknown-linux-musl` và `aarch64-unknown-linux-musl`; binary được đặt ở
+`dist/youyi-linux-amd64`, `dist/youyi-linux-arm64` kèm `dist/SHA256SUMS`.
+
+`dist/` là nguồn dự phòng của `install.sh` (và là nguồn cập nhật của các bản
+`youyi update` cũ), nên sau mỗi release phải cập nhật cả release asset lẫn
+`dist/` để người dùng cũ nhận được bản mới.
