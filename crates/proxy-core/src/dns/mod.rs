@@ -124,13 +124,18 @@ impl Resolver {
         // A rule may list several upstreams; they are tried in order so a
         // panel-provided "1.1.1.1,8.8.8.8" list still resolves when the first
         // server is unreachable.
-        let ids = settings
+        // Borrow the rule's upstream list instead of cloning it: this runs for
+        // every direct connection, including cache hits.
+        let ids: &[usize] = settings
             .rules
             .iter()
             .find(|(rule, _)| rule.matches(&domain, settings.geo.as_deref()))
-            .map_or_else(|| vec![settings.direct], |(_, ids)| ids.clone());
+            .map_or_else(
+                || std::slice::from_ref(&settings.direct),
+                |(_, ids)| ids.as_slice(),
+            );
         let mut failure = None;
-        for id in ids {
+        for &id in ids {
             let via = settings.upstreams[id]
                 .via
                 .as_ref()

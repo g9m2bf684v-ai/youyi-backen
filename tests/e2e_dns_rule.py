@@ -6,7 +6,7 @@ The mock V2Node panel sends a legacy Xray `routes` entry whose `action` is
 name through the upstream in `action_value` (a local UDP DNS server) instead of
 the system resolver, then connect to the returned address.
 
-Usage: python3 tests/e2e_v2node_dns.py [path-to-youyi-binary] [v2node|v2board]
+Usage: python3 tests/e2e_dns_rule.py [path-to-youyi-binary] [v2node|v2board]
 
 `v2board` exercises the classic UniProxy interface, which normalizes the same
 `routes` array through a different adapter.

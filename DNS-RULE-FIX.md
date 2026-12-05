@@ -73,6 +73,40 @@ Mỗi entry trong `match` sinh một `DnsRule` riêng vì Xray coi các entry l�
 (OR), còn youyi kết hợp nhiều điều kiện trong một rule theo kiểu **và** (AND).
 Cách này giữ đúng ngữ nghĩa OR mà không đổi semantics của `Selector`.
 
+### Phạm vi panel và giao thức
+
+Panel gvboard (Go) trả `routes` cho **cả hai** endpoint: `UniConfig`
+(`/api/v1/server/UniProxy/config`) và `V2Config` (`/api/v2/server/config`) đều
+gọi `withRoutes` (`internal/nodeapi/config.go`). Panel bỏ qua tham số
+`routing_format=oxrift-v1`, nên youyi luôn nhận `routes` dạng Xray — đúng đường
+đã sửa. Trường `match` có thể là **mảng** hoặc **chuỗi** (một số bản ghi cũ);
+adapter chấp nhận cả hai, còn `match` dạng object bị bỏ qua (không biến thành
+resolver mặc định).
+
+| Chế độ cài | Adapter | Kết quả |
+| --- | --- | --- |
+| `--panel-type=v2board-uniproxy` (node thường) | `v2board.rs` → `normalize` → `legacy` | `routes` được giữ nguyên và chuyển thành `dns.rules` |
+| `--panel-type=v2board` (auto) | `auto.rs` chọn V2Node hoặc UniProxy | cả hai nhánh đều qua cùng bước chuyển đổi |
+| `--panel-type=v2node` | `v2node.rs` | `routes` được gộp vào policy; `oxrift_routing` (nếu có) vẫn được giữ |
+
+Mọi giao thức inbound đều đi qua `Router` của `proxy-core`, nơi gọi
+`Resolver` (áp dụng DNS rule) trước khi dial:
+
+| Giao thức | TCP | UDP |
+| --- | --- | --- |
+| VLESS | `connections.rs` → `router.connect` | XUDP `xudp.rs` / `xudp/global.rs` → `router.udp`; UDP native → `resolver.udp` (sau `validate_direct_udp`) |
+| VMess | `connections.rs` → `router.connect` | `connections.rs` → `router.udp` |
+| Trojan | `connections.rs` → `router.connect` | `connections.rs` → `router.udp` |
+| Shadowsocks | `connections.rs` → `router.connect` | `datagrams.rs` → `resolver.udp` (sau `validate_direct_udp`) |
+| Hysteria2 / TUIC | `quic/mod.rs` → `router.connect` | `quic/datagrams.rs` → `resolver.udp_address` (sau `validate_direct_udp`) |
+| AnyTLS | `anytls.rs` → `router.connect` | `anytls.rs` → `router.udp` |
+| Mieru | `mieru.rs` → `router.connect` | `stream_udp.rs` → `router.udp` |
+| SOCKS5 (nếu bật) | `connections.rs` → `router.connect` | `socks_udp.rs` → `router.udp_for_association` |
+
+Không còn lời gọi `tokio::net::lookup_host` nào trong đường outbound của
+giao thức; resolver hệ thống chỉ dùng khi panel không gửi `dns` (hành vi cũ),
+để phân giải địa chỉ của chính server proxy, hoặc bootstrap cho upstream DNS.
+
 ### Proxy config & core
 
 | Tệp | Thay đổi |
@@ -93,6 +127,8 @@ Cách này giữ đúng ngữ nghĩa OR mà không đổi semantics của `Selec
   panel đổi cấu hình (đã chạy trong `spawn_blocking` sẵn có).
 - Tra rule là quét chuỗi trên danh sách nhỏ (chỉ các rule `action = dns`), cache
   TTL dùng lại nguyên `dns/cache.rs` (mặc định 4096 entry).
+- `Resolver::target` mượn thẳng slice upstream của rule (`&[usize]`) thay vì
+  clone `Vec` cho mỗi kết nối, kể cả khi cache hit — không thêm cấp phát.
 - Fallback nhiều upstream chỉ chạy khi upstream trước lỗi/không trả IP.
 - Kết nối đang chạy giữ `Arc<Router>` cũ; kết nối mới dùng policy mới — không
   restart, không rớt kết nối.
@@ -101,22 +137,22 @@ Cách này giữ đúng ngữ nghĩa OR mà không đổi semantics của `Selec
 
 ```bash
 cargo check --workspace          # 0 error
-cargo test --workspace           # 25 test, 0 failed
+cargo test --workspace           # 27 test, 0 failed
 ```
 
-Kết quả trên máy build: **20 test panel-adapters + 5 test proxy-core, 100% PASS**
+Kết quả trên máy build: **22 test panel-adapters + 5 test proxy-core, 100% PASS**
 (gồm test mô phỏng payload 380+ quy tắc, các định dạng `action_value`, gộp policy,
 và test phân giải thật với hai DNS server UDP nội bộ: domain khớp đi đúng
 upstream, domain không khớp đi DNS mặc định, danh sách upstream có fallback).
 
-Ngoài unit test, một bài end-to-end mới (`tests/e2e_v2node_dns.py`) dựng panel
+Ngoài unit test, một bài end-to-end mới (`tests/e2e_dns_rule.py`) dựng panel
 giả gửi `routes` có `action: dns`, một DNS server UDP nội bộ, rồi bắt node kết
 nối tới `echo.test`; test xác nhận DNS server tuỳ chỉnh nhận đúng truy vấn và
 kết nối thành công:
 
 ```bash
-python3 tests/e2e_v2node_dns.py target/release/youyi v2node
-python3 tests/e2e_v2node_dns.py target/release/youyi v2board
+python3 tests/e2e_dns_rule.py target/release/youyi v2node
+python3 tests/e2e_dns_rule.py target/release/youyi v2board
 # node: INFO applying 1 panel DNS rule(s) with 1 custom upstream(s)
 # PASS [v2node]: 指定DNS服务器进行解析 -> custom DNS upstream -> echo
 # PASS [v2board]: 指定DNS服务器进行解析 -> custom DNS upstream -> echo

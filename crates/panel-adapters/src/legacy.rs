@@ -37,7 +37,9 @@ pub(crate) struct LegacyRoutes {
 struct Route {
     action: String,
     action_value: Option<String>,
-    matches: Vec<String>,
+    /// `None` when the panel sent a shape that is neither a string nor an
+    /// array, so the route is skipped instead of becoming a catch-all.
+    matches: Option<Vec<String>>,
 }
 
 impl LegacyRoutes {
@@ -84,6 +86,10 @@ impl LegacyRoutes {
                 *unsupported.entry(route.action.clone()).or_default() += 1;
                 continue;
             }
+            let Some(matches) = route.matches.as_deref() else {
+                log::warn!("ignoring legacy DNS route: match is not a string or array");
+                continue;
+            };
             let servers = match route.dns_nameservers(&mut used) {
                 Ok(servers) => servers,
                 Err(error) => {
@@ -98,7 +104,7 @@ impl LegacyRoutes {
                     .or_insert(DnsNameserver::Address(address));
             }
             let mut matched = false;
-            for entry in &route.matches {
+            for entry in matches {
                 match dns_rule(entry, &names, geosite) {
                     Ok(Some(rule)) => {
                         rules.push(rule);
@@ -110,7 +116,7 @@ impl LegacyRoutes {
                     }
                 }
             }
-            if !matched && route.matches.is_empty() && fallback.is_none() {
+            if !matched && matches.is_empty() && fallback.is_none() {
                 // A DNS action without match rules is the panel's default
                 // resolver; apply it to direct targets only so the node's own
                 // address keeps using the system resolver.
@@ -174,19 +180,28 @@ impl Route {
     fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let action = object.get("action")?.as_str()?.trim().to_ascii_lowercase();
-        let matches = object
-            .get("match")
-            .and_then(Value::as_array)
-            .map(|entries| {
+        let matches = match object.get("match") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            // Legacy rows may store one entry as a bare JSON string.
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                Some(if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text.to_owned()]
+                })
+            }
+            Some(Value::Array(entries)) => Some(
                 entries
                     .iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
                     .filter(|entry| !entry.is_empty())
                     .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect(),
+            ),
+            Some(_) => None,
+        };
         let action_value = match object.get("action_value") {
             Some(Value::String(text)) => Some(text.clone()),
             Some(Value::Number(number)) => Some(number.to_string()),
@@ -594,6 +609,29 @@ mod tests {
         let dns = policy.dns.expect("dns config");
         assert_eq!(dns.direct_nameserver.as_deref(), Some("panel_0"));
         assert!(dns.rules.is_empty());
+    }
+
+    #[test]
+    fn string_match_is_accepted_and_object_match_is_skipped() {
+        let routes = [
+            json!({"id": 1, "match": "plain.example.org", "action": "dns", "action_value": "1.1.1.1"}),
+            json!({"id": 2, "match": {"1": "z"}, "action": "dns", "action_value": "8.8.8.8"}),
+        ];
+        let policy = LegacyRoutes::parse(&routes).apply(None).expect("policy");
+        let dns = policy.dns.expect("dns config");
+        assert_eq!(dns.rules.len(), 1);
+        assert_eq!(dns.rules[0].domain_suffixes, vec!["plain.example.org"]);
+        // The malformed match must not become a catch-all resolver.
+        assert!(dns.direct_nameserver.is_none());
+        let addresses: Vec<&str> = dns
+            .nameserver
+            .values()
+            .filter_map(|nameserver| match nameserver {
+                DnsNameserver::Address(address) => Some(address.as_str()),
+                DnsNameserver::WithOutbound(_) => None,
+            })
+            .collect();
+        assert!(!addresses.contains(&"udp://8.8.8.8:53"));
     }
 
     #[test]
