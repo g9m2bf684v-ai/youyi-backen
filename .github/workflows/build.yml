@@ -70,7 +70,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/$TARGET/release/youyi" "dist/$ASSET"
-          RUSTUP_TOOLCHAIN="$RUST_VERSION" python3 scripts/collect_licenses.py "$RUST_VERSION" "$TARGET" "dist/third-party-licenses-$PLATFORM.txt"
+          RUSTUP_TOOLCHAIN="$RUST_VERSION" python3 scripts/collect_licenses.py "$RUST_VERSION" "dist/third-party-licenses-$PLATFORM.txt" "$TARGET"
       - name: Verify installer
         if: runner.os == 'Linux' && github.event_name != 'pull_request'
         run: |
