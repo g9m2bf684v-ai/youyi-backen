@@ -13,6 +13,11 @@ Một binary dùng cho cả **UniProxy** (node thường) và **V2Node API**:
 - Release profile: `opt-level = 3`, `lto = true`, `codegen-units = 1`,
   `strip = true` để binary nhỏ nhất có thể.
 
+> **Bản cập nhật này** đã gộp lõi Oxrift 8.12 (DNS DoH3/DoQ, fake-IP, Snell,
+> NaïveProxy, MASQUE, UoT, TUN, system proxy, REDIRECT/TPROXY, rule-sets…).
+> Xem [CAP-NHAT-8.12.md](CAP-NHAT-8.12.md) để biết phần nào được giữ nguyên và
+> cách nâng cấp binary không gián đoạn.
+
 ## Cài đặt một dòng
 
 Chạy bằng `root` trên VPS Linux (x86_64/ARM64, systemd hoặc OpenRC). Lệnh cho

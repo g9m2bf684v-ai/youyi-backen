@@ -3,7 +3,7 @@
 Tài liệu vận hành đầy đủ: cài đặt, panel, chứng chỉ, nhiều node, quản trị, xử lý
 sự cố và phát hành lên GitHub.
 
-- Phiên bản binary trong gói: **1.0.2**
+- Phiên bản binary trong gói: **1.1.0**
 - Lõi: [Oxrift](https://github.com/hajidishu/oxrift) (GPL-3.0), data plane giữ nguyên
 - Chạy 1 process duy nhất, không có daemon phụ
 
@@ -115,7 +115,7 @@ thường, dùng `v2board-uniproxy`.
 | `--local-binary=PATH` | Cài binary có sẵn |
 | `--self-signed` | Tạo self-signed khi `--cert-mode=file` thiếu file |
 
-Tham số tương thích bản Oxrift cũ: `--interface v2node`, `bash install.sh v1.0.2 ...`.
+Tham số tương thích bản Oxrift cũ: `--interface v2node`, `bash install.sh v1.1.0 ...`.
 
 Không truyền `--panel-type`:
 - có `--node-type` → UniProxy
@@ -160,7 +160,7 @@ không khớp vẫn dùng DNS mặc định (system) hoặc `direct_nameserver` 
 | `tcp://1.1.1.1`, `tls://dot.example.org` | DNS qua TCP hoặc DoT |
 | `https://dns.google/dns-query` | DoH |
 | `https+local://doh.pub/dns-query` | DoH (bỏ hậu tố `+local`) |
-| `1.1.1.1,8.8.8.8` | Nhiều upstream, thử lần lượt khi server trước không trả lời |
+| `1.1.1.1,8.8.8.8` | Nhiều upstream; 8.12 truy vấn song song và dùng đáp án hợp lệ đầu tiên |
 | `localhost`, `system` | DNS của hệ điều hành |
 
 Các tiền tố `match` được hỗ trợ: `domain:` (mặc định), `full:`, `keyword:`,
@@ -299,7 +299,7 @@ youyi check --config /etc/youyi/config.yaml
 
 ```bash
 youyi update
-youyi update --version=v1.0.2
+youyi update --version=v1.1.0
 ```
 
 Quay lui:
@@ -361,7 +361,7 @@ Cách B — dòng lệnh (repo mới, rỗng):
 cd youyi-backen
 git init -b main
 git add -A
-git commit -m "youyi-backend v1.0.2"
+git commit -m "youyi-backend v1.1.0"
 git remote add origin https://github.com/<USER>/youyi-backen.git
 git push -u origin main
 ```
@@ -371,10 +371,10 @@ thư mục vào (giữ cấu trúc). Binary trong `dist/` dưới 25 MB nên upl
 
 ### 10.3 Tạo release
 
-Khuyến nghị tạo release `v1.0.2`:
+Khuyến nghị tạo release `v1.1.0`:
 
 - Vào **Releases → Draft a new release**.
-- Tag `v1.0.2`.
+- Tag `v1.1.0`.
 - Upload:
   - `dist/youyi-linux-amd64`
   - `dist/youyi-linux-arm64`
@@ -382,11 +382,11 @@ Khuyến nghị tạo release `v1.0.2`:
   - `install.sh`
   - `LICENSE`
 
-Nếu chưa tạo release, installer v1.0.2 tự phát hiện không có release mới và tải
+Nếu chưa tạo release, installer v1.1.0 tự phát hiện không có release mới và tải
 binary từ `dist/` trên `main` — vẫn cài được.
 
 Nếu dùng GitHub Actions: `.github/workflows/build.yml` sẽ tự build và tạo release
-khi push tag `v1.0.2` (cần bật Actions).
+khi push tag `v1.1.0` (cần bật Actions).
 
 ### 10.4 Kiểm tra sau upload
 

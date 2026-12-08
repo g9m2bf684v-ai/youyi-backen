@@ -3,7 +3,7 @@ members = ["apps/proxy", "crates/proxy-config", "crates/proxy-core", "crates/pan
 resolver = "2"
 
 [workspace.package]
-version = "1.0.6"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.92"
 
@@ -11,6 +11,7 @@ rust-version = "1.92"
 aes = "0.9"
 anyhow = "1"
 arc-swap = "1.9"
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
 aws-lc-rs = "1"
 base64 = "0.22"
 blake2 = "0.10"
@@ -22,8 +23,9 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", features = ["sink"] }
 fst = "0.4"
 h2 = "0.4"
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+# Includes CONNECT-IP and the standard HTTP/3 CONNECT pseudo-header fix.
+h3 = { git = "https://github.com/hyperium/h3.git", rev = "e07e69412876f7e26f026bd75a48b2704d8c8283", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = { git = "https://github.com/hyperium/h3.git", rev = "e07e69412876f7e26f026bd75a48b2704d8c8283" }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 http = "1"
 log = "0.4"
@@ -46,6 +48,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "async"] }
 sha2 = "0.11"
 shake = "0.1"
 shadowsocks = { version = "=1.25.0", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "security-replay-attack-detect"] }

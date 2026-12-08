@@ -42,6 +42,7 @@ impl V2Node {
     pub fn new(
         url: &str,
         token: String,
+        proxy: Option<reqwest::Proxy>,
         identity_files: Option<(PathBuf, PathBuf)>,
     ) -> Result<Self> {
         let base = Url::parse(url).context("invalid panel URL")?;
@@ -60,11 +61,14 @@ impl V2Node {
             "panel URL contains authentication or extra components"
         );
         ensure!(!token.is_empty(), "panel token is empty");
-        let client = Client::builder()
+        let mut client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(10))
-            .build()?;
+            .timeout(Duration::from_secs(10));
+        if let Some(proxy) = proxy {
+            client = client.proxy(proxy);
+        }
+        let client = client.build()?;
         Ok(Self {
             base,
             token,
@@ -149,6 +153,16 @@ impl V2Node {
     /// Panels that only include `routes` in their default response would
     /// otherwise hide the legacy Xray rules (including the `dns` action) from
     /// this adapter. A failure is not fatal: the node keeps the rules it had.
+    /// Check which API a panel speaks without touching the body cache.
+    ///
+    /// `auto` uses this to pick an interface; a probe must not make the first
+    /// real config fetch look unchanged, or the node would never start.
+    pub(crate) async fn probe(&self, id: u64) -> Result<()> {
+        self.get::<NodeResponse>(id, CONFIG, None, false, false)
+            .await
+            .map(|_| ())
+    }
+
     async fn legacy_routes(&self, id: u64) -> Vec<Value> {
         let result = async {
             let response = self
@@ -973,10 +987,10 @@ mod tests {
         let node = decode_node(value).unwrap();
         let policy = node.routing.expect("routing policy");
         let dns = policy.dns.expect("dns config");
-        assert_eq!(dns.default_nameserver, "system");
+        assert_eq!(dns.default_nameserver.names(), ["system"]);
         assert_eq!(dns.rules.len(), 1);
         assert_eq!(dns.rules[0].domain_suffixes, vec!["netflix.com"]);
-        assert_eq!(dns.rules[0].nameservers, vec!["panel_0"]);
+        assert_eq!(dns.rules[0].nameserver.names(), ["panel_0"]);
         match dns.nameserver.get("panel_0").expect("nameserver") {
             proxy_config::DnsNameserver::Address(address) => {
                 assert_eq!(address, "udp://8.8.8.8:53")
@@ -1007,4 +1021,5 @@ mod tests {
         let node = decode_node(value).unwrap();
         assert!(node.routing.is_none());
     }
+
 }

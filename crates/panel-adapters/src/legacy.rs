@@ -20,7 +20,8 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use proxy_config::{
-    Dns, DnsCache, DnsNameserver, DnsRule, Outbound, Protocol, Routing, Security, Transport,
+    Dns, DnsCache, DnsNameserver, DnsRule, NameserverSelection, Outbound, Protocol, Routing,
+    Security, Transport,
 };
 use serde_json::Value;
 
@@ -80,7 +81,7 @@ impl LegacyRoutes {
         let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
         let mut nameservers = BTreeMap::new();
         let mut rules = Vec::new();
-        let mut fallback: Option<String> = None;
+        let mut fallback: Option<NameserverSelection> = None;
         for route in &self.routes {
             if route.action != DNS_ACTION {
                 *unsupported.entry(route.action.clone()).or_default() += 1;
@@ -120,7 +121,7 @@ impl LegacyRoutes {
                 // A DNS action without match rules is the panel's default
                 // resolver; apply it to direct targets only so the node's own
                 // address keeps using the system resolver.
-                fallback = names.into_iter().next();
+                fallback = names.into_iter().next().map(NameserverSelection::One);
             }
         }
         if !unsupported.is_empty() {
@@ -166,6 +167,7 @@ impl LegacyRoutes {
                     outbounds: BTreeMap::from([("direct".to_owned(), direct_outbound())]),
                     routing: Routing {
                         default_outbound: "direct".to_owned(),
+                        resolve_destination: false,
                         rules: Vec::new(),
                     },
                     dns: Some(dns),
@@ -276,8 +278,8 @@ fn dns_rule(entry: &str, nameservers: &[String], geosite: bool) -> Result<Option
         domain_wildcards: Vec::new(),
         domain_regexes: Vec::new(),
         geosite: Vec::new(),
-        nameserver: None,
-        nameservers: nameservers.to_vec(),
+        rule_set: Vec::new(),
+        nameserver: NameserverSelection::Many(nameservers.to_vec()),
     };
     let target = match kind {
         MatchKind::Full => &mut rule.domains,
@@ -378,7 +380,9 @@ fn unique_name(base: String, used: &mut BTreeSet<String>) -> String {
 
 fn empty_dns() -> Dns {
     Dns {
-        default_nameserver: "system".to_owned(),
+        default_nameserver: NameserverSelection::One("system".to_owned()),
+        fallback_nameserver: None,
+        fallback_filter: None,
         proxy_server_nameserver: None,
         direct_nameserver: None,
         bootstrap_nameserver: Vec::new(),
@@ -389,6 +393,7 @@ fn empty_dns() -> Dns {
         hosts: BTreeMap::new(),
         rules: Vec::new(),
         cache: DnsCache::default(),
+        fake_ip: None,
     }
 }
 
@@ -403,9 +408,12 @@ fn direct_outbound() -> Outbound {
         hysteria2: None,
         tuic: None,
         mieru: None,
+        snell: None,
+        masque: None,
         flow: None,
         packet_encoding: None,
         multiplex: None,
+        udp_over_tcp: None,
         username: None,
         cipher: None,
         password: None,
@@ -444,8 +452,13 @@ mod tests {
             domain_wildcards: Vec::new(),
             domain_regexes: Vec::new(),
             geosite: Vec::new(),
-            nameserver: nameserver.map(str::to_owned),
-            nameservers: nameservers.iter().map(|name| (*name).to_owned()).collect(),
+            rule_set: Vec::new(),
+            nameserver: match nameserver {
+                Some(name) => NameserverSelection::One(name.to_owned()),
+                None => NameserverSelection::Many(
+                    nameservers.iter().map(|name| (*name).to_owned()).collect(),
+                ),
+            },
         }
     }
 
@@ -518,6 +531,7 @@ mod tests {
                 outbounds: BTreeMap::from([("direct".to_owned(), direct_outbound())]),
                 routing: Routing {
                     default_outbound: "direct".to_owned(),
+                    resolve_destination: false,
                     rules: Vec::new(),
                 },
                 dns: None,
@@ -534,15 +548,14 @@ mod tests {
         assert_eq!(policy.routing.default_outbound, "direct");
         assert!(policy.outbounds.contains_key("direct"));
         let dns = policy.dns.expect("dns config");
-        assert_eq!(dns.default_nameserver, "system");
+        assert_eq!(dns.default_nameserver.names(), ["system"]);
         assert!(dns.nameserver.contains_key("system"));
         assert_eq!(address(&dns, "panel_0"), "udp://8.8.8.8:53");
         assert_eq!(address(&dns, "panel_1"), "udp://1.1.1.1:53");
         // geoip has no DNS equivalent and is skipped, leaving five rules.
         assert_eq!(dns.rules.len(), 5);
         for rule in &dns.rules {
-            assert_eq!(rule.nameservers, vec!["panel_0", "panel_1"]);
-            assert!(rule.nameserver.is_none());
+            assert_eq!(rule.nameserver.names(), ["panel_0", "panel_1"]);
         }
         assert_eq!(dns.rules[0].domain_suffixes, vec!["netflix.com"]);
         assert_eq!(dns.rules[1].domains, vec!["api.example.org"]);
@@ -557,10 +570,13 @@ mod tests {
             outbounds: BTreeMap::from([("direct".to_owned(), direct_outbound())]),
             routing: Routing {
                 default_outbound: "direct".to_owned(),
+                resolve_destination: false,
                 rules: Vec::new(),
             },
             dns: Some(Dns {
-                default_nameserver: "office".to_owned(),
+                default_nameserver: NameserverSelection::One("office".to_owned()),
+                fallback_nameserver: None,
+                fallback_filter: None,
                 proxy_server_nameserver: None,
                 direct_nameserver: None,
                 bootstrap_nameserver: Vec::new(),
@@ -574,6 +590,7 @@ mod tests {
                     ..empty_rule(Some("office"), &[])
                 }],
                 cache: DnsCache::default(),
+                fake_ip: None,
             }),
             geodata: None,
         };
@@ -587,7 +604,7 @@ mod tests {
             .apply(Some(existing))
             .expect("policy");
         let dns = policy.dns.expect("dns config");
-        assert_eq!(dns.default_nameserver, "office");
+        assert_eq!(dns.default_nameserver.names(), ["office"]);
         assert_eq!(dns.rules.len(), 2);
         assert_eq!(dns.rules[1].domain_suffixes, vec!["blocked.example"]);
         assert_eq!(address(&dns, "panel_0"), "https://dns.google/dns-query");
@@ -607,7 +624,10 @@ mod tests {
         let routes = [route(1, "dns", json!("tcp://9.9.9.9"), &[])];
         let policy = LegacyRoutes::parse(&routes).apply(None).expect("policy");
         let dns = policy.dns.expect("dns config");
-        assert_eq!(dns.direct_nameserver.as_deref(), Some("panel_0"));
+        assert_eq!(
+            dns.direct_nameserver.as_ref().map(NameserverSelection::names),
+            Some(&["panel_0".to_owned()][..])
+        );
         assert!(dns.rules.is_empty());
     }
 

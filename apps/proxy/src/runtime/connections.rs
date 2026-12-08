@@ -8,15 +8,18 @@ use anyhow::{Context, Result, ensure};
 use proxy_config::{Protocol, VlessFlow};
 use proxy_core::{
     Stream,
-    protocol::{mux, shadowsocks, socks5, trojan, vless, vmess},
+    protocol::{
+        Destination,
+        datagram::{DatagramLink, read_length_prefixed},
+        mux, shadowsocks, snell, socks5, trojan, uot, vless, vmess,
+    },
     relay::{self, BufferBudget},
     routing::Router,
     transport::Ingress,
-    users::Users,
+    users::{Session, Users},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UdpSocket,
+    io::AsyncWriteExt,
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
@@ -36,10 +39,14 @@ pub struct NodeState {
     pub name: String,
     pub label: String,
     pub protocol: Protocol,
+    pub(super) tproxy: Option<(SocketAddr, proxy_config::TproxyInbound)>,
     pub ingress: Option<Ingress>,
     pub(super) quic: Option<super::quic::Inbound>,
     pub(super) quic_transport: Option<quinn::ServerConfig>,
     pub(super) vmess: Option<vmess::Server>,
+    pub(super) snell: Option<snell::Server>,
+    pub(super) masque: Option<proxy_core::protocol::masque::Server>,
+    pub(super) naive: Option<Arc<proxy_core::protocol::naive::Server>>,
     pub(super) mieru: Option<super::mieru::Inbound>,
     pub(super) trojan: Option<trojan::Passwords>,
     pub(super) anytls: Option<super::anytls::InboundConfig>,
@@ -50,6 +57,8 @@ pub struct NodeState {
     pub vless_flow: Option<VlessFlow>,
     pub(super) multiplex: super::multiplex::Policy,
     pub(super) xudp: Arc<super::xudp::Registry>,
+    pub(super) udp_over_tcp: bool,
+    pub(super) credentials: Option<super::passwords::Named>,
     pub staleness: Option<(Arc<Mutex<Instant>>, Duration)>,
 }
 
@@ -71,6 +80,7 @@ impl NodeState {
             label: name.clone(),
             name,
             protocol,
+            tproxy: None,
             ingress,
             quic: None,
             quic_transport: None,
@@ -78,6 +88,9 @@ impl NodeState {
             trojan: None,
             mieru: None,
             vmess: None,
+            snell: None,
+            masque: None,
+            naive: None,
             users,
             router,
             shadowsocks: None,
@@ -85,32 +98,111 @@ impl NodeState {
             vless_flow: None,
             multiplex: Default::default(),
             xudp: Default::default(),
+            udp_over_tcp: false,
+            credentials: None,
             staleness: None,
         }
     }
 }
 
-pub async fn connection(
+pub(super) struct Peer {
+    pub remote: SocketAddr,
+    pub local: Option<SocketAddr>,
+}
+
+impl From<SocketAddr> for Peer {
+    fn from(remote: SocketAddr) -> Self {
+        Self {
+            remote,
+            local: None,
+        }
+    }
+}
+
+pub(super) async fn connection(
     node: Arc<NodeState>,
     shared: Arc<Shared>,
     mut stream: Stream,
-    peer: SocketAddr,
+    addresses: Peer,
     cancellation: CancellationToken,
     _permit: OwnedSemaphorePermit,
     authenticated: impl FnOnce(),
 ) -> Result<()> {
     ensure!(node.fresh(), "panel user data is stale");
+    let peer = addresses.remote;
     match node.protocol {
+        Protocol::Naive => {
+            let server = node
+                .naive
+                .as_ref()
+                .context("Naive listener is not configured")?;
+            let forward = super::naive::forward(&node, &shared, cancellation);
+            server.h2(stream, forward, peer, authenticated).await?;
+        }
+        Protocol::Masque => {
+            let server = node
+                .masque
+                .as_ref()
+                .context("MASQUE listener is not configured")?;
+            let forward = super::masque::forward(&node, &shared, cancellation);
+            server.h2(stream, forward, authenticated).await?;
+        }
+        Protocol::Snell => {
+            super::snell::serve(&node, &shared, stream, peer, &cancellation, authenticated).await?;
+        }
+        #[cfg(target_os = "linux")]
+        Protocol::Redirect | Protocol::Tproxy => {
+            authenticated();
+            Box::pin(super::transparent::tcp(
+                &node,
+                &shared,
+                stream,
+                peer,
+                &cancellation,
+            ))
+            .await?;
+        }
+        Protocol::Http => {
+            authenticated();
+            super::http::serve(stream, &node, &shared, peer, &cancellation, None).await?;
+        }
         Protocol::Socks5 => {
-            let request = timeout(shared.handshake, socks5::request(&mut stream)).await??;
+            let verify = node.credentials.as_ref().map(|credentials| {
+                let users = &node.users;
+                move |name: &[u8], password: &[u8]| {
+                    let uuid = credentials
+                        .authenticate(name, password)
+                        .context("invalid SOCKS5 credentials")?;
+                    users.connect_exact(uuid, peer.ip().to_canonical())
+                }
+            });
+            let (request, account) =
+                timeout(shared.handshake, socks5::request(&mut stream, verify)).await??;
             authenticated();
             let destination = match request {
                 socks5::Request::Connect(destination) => destination,
                 socks5::Request::Associate => {
-                    return super::socks_udp::serve(stream, peer.ip(), node, shared, cancellation)
-                        .await;
+                    return super::socks_udp::serve(
+                        stream,
+                        addresses,
+                        node,
+                        shared,
+                        cancellation,
+                        account.map(Arc::new),
+                    )
+                    .await;
                 }
             };
+            if let Some(version) = uot::version(&destination) {
+                if !node.udp_over_tcp {
+                    socks5::respond(&mut stream, 2).await?;
+                    anyhow::bail!("UDP over TCP is disabled on this listener");
+                }
+                socks5::respond(&mut stream, 0).await?;
+                return super::stream_udp::context(&node, &shared, peer)
+                    .uot(stream, version, account.map(Arc::new), &cancellation)
+                    .await;
+            }
             let connection = timeout(
                 shared.connect,
                 node.router.connect(&node.name, peer, &destination),
@@ -129,7 +221,15 @@ pub async fn connection(
             };
             socks5::respond(&mut stream, 0).await?;
             tokio::select! {
-                result = relay::relay(&mut *stream, &mut *target, &shared.budget, shared.idle, None, |_, _| {}) => result?,
+                result = relay::relay_streams(
+                    &mut *stream, &mut *target, &shared.budget, shared.idle,
+                    account.as_ref().and_then(Session::rate),
+                    |flow, size| {
+                        if let Some(account) = &account {
+                            account.count(flow, size);
+                        }
+                    },
+                ) => result?,
                 _ = cancellation.cancelled() => {}
             }
         }
@@ -163,6 +263,16 @@ pub async fn connection(
                         .await?;
                     }
                     vmess::Command::Tcp(destination) => {
+                        if let Some(version) = uot::version(&destination) {
+                            ensure!(
+                                node.udp_over_tcp,
+                                "UDP over TCP is disabled on this listener"
+                            );
+                            let stream = request.accept(stream).await?;
+                            return super::stream_udp::context(&node, &shared, peer)
+                                .uot(stream, version, Some(account.clone()), &cancellation)
+                                .await;
+                        }
                         if mux::is_service(&destination) {
                             let settings = node
                                 .multiplex
@@ -298,6 +408,17 @@ pub async fn connection(
                         .destination
                         .as_ref()
                         .context("missing VLESS TCP destination")?;
+                    if let Some(version) = uot::version(destination) {
+                        ensure!(
+                            node.udp_over_tcp,
+                            "UDP over TCP is disabled on this listener"
+                        );
+                        ensure!(flow.is_none(), "VLESS Vision uses XUDP for UDP requests");
+                        vless::write_response(&mut stream).await?;
+                        return super::stream_udp::context(&node, &shared, peer)
+                            .uot(stream, version, Some(Arc::new(session)), &cancellation)
+                            .await;
+                    }
                     if mux::is_service(destination) {
                         ensure!(
                             flow.is_none(),
@@ -329,7 +450,7 @@ pub async fn connection(
                         stream = vless::vision::wrap(stream, request.user, false, true)?;
                     }
                     tokio::select! {
-                        result = relay::relay(&mut *stream, &mut *target, &shared.budget, shared.idle, session.rate(), |flow, count| session.count(flow, count)) => result?,
+                        result = relay::relay_streams(&mut *stream, &mut *target, &shared.budget, shared.idle, session.rate(), |flow, count| session.count(flow, count)) => result?,
                         _ = session.cancel().cancelled() => {}
                         _ = cancellation.cancelled() => {}
                     }
@@ -339,13 +460,14 @@ pub async fn connection(
                         .destination
                         .as_ref()
                         .context("missing VLESS UDP destination")?;
-                    node.router
-                        .validate_direct_udp(&node.name, peer, destination)?;
-                    let socket =
-                        timeout(shared.connect, node.router.resolver().udp(destination)).await??;
+                    let link = timeout(
+                        shared.connect,
+                        node.router.udp(&node.name, peer, destination),
+                    )
+                    .await??;
                     vless::write_response(&mut stream).await?;
                     tokio::select! {
-                        result = udp_relay(stream, socket, shared.idle, &session) => result?,
+                        result = udp_relay(stream, link, destination, shared.idle, &session) => result?,
                         _ = session.cancel().cancelled() => {}
                         _ = cancellation.cancelled() => {}
                     }
@@ -373,6 +495,15 @@ pub async fn connection(
                 .map(|id| node.users.connect_exact(id, peer.ip()))
                 .transpose()?;
             authenticated();
+            if let Some(version) = uot::version(&destination) {
+                ensure!(
+                    node.udp_over_tcp,
+                    "UDP over TCP is disabled on this listener"
+                );
+                return super::stream_udp::context(&node, &shared, peer)
+                    .uot(stream, version, session.map(Arc::new), &cancellation)
+                    .await;
+            }
             let mut target = timeout(
                 shared.connect,
                 node.router.connect(&node.name, peer, &destination),
@@ -398,40 +529,39 @@ pub async fn connection(
 
 async fn udp_relay(
     stream: Stream,
-    socket: UdpSocket,
+    mut link: DatagramLink,
+    destination: &Destination,
     idle: Duration,
     stats: &proxy_core::users::Session,
 ) -> Result<()> {
-    use proxy_core::protocol::datagram::{DatagramBuffer, receive};
     use relay::Flow;
+
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let pull = async {
-        loop {
-            let size = timeout(idle, reader.read_u16()).await?? as usize;
-            let mut packet = DatagramBuffer::new(size);
-            timeout(idle, reader.read_exact(&mut packet)).await??;
-            if let Some(rate) = stats.rate() {
-                rate.wait(size).await;
+    let mut input = bytes::BytesMut::new();
+    loop {
+        timeout(idle, async {
+            tokio::select! {
+                packet = read_length_prefixed(&mut reader, &mut input) => {
+                    let packet = packet?;
+                    if let Some(rate) = stats.rate() {
+                        rate.wait(packet.len()).await;
+                    }
+                    link.send(destination, &packet).await?;
+                    stats.count(Flow::Upload, packet.len());
+                }
+                packet = link.receive() => {
+                    let packet = packet?;
+                    if let Some(rate) = stats.rate() {
+                        rate.wait(packet.len()).await;
+                    }
+                    writer.write_u16(packet.len().try_into()?).await?;
+                    writer.write_all(&packet).await?;
+                    writer.flush().await?;
+                    stats.count(Flow::Download, packet.len());
+                }
             }
-            stats.count(Flow::Upload, socket.send(&packet).await?);
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-    let push = async {
-        loop {
-            let packet = timeout(idle, receive(&socket)).await??;
-            let size = packet.len();
-            if let Some(rate) = stats.rate() {
-                rate.wait(size).await;
-            }
-            writer.write_u16(size as u16).await?;
-            writer.write_all(&packet).await?;
-            writer.flush().await?;
-            stats.count(Flow::Download, size);
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-    tokio::select! { result = pull => result, result = push => result }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+    }
 }

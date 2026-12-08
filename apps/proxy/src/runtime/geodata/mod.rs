@@ -1,12 +1,7 @@
 mod cache;
 mod download;
 
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs::File, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use proxy_config::GeoSource;
@@ -30,22 +25,11 @@ struct Remote {
     refresh_on_start: bool,
 }
 
-pub(super) fn cache_directory(app: &Path, source_kind: &str, name: &str) -> PathBuf {
-    let mut key = blake3::Hasher::new();
-    key.update(app.file_name().unwrap_or_default().as_encoded_bytes());
-    key.update(&[0]);
-    key.update(source_kind.as_bytes());
-    key.update(&[0]);
-    key.update(name.as_bytes());
-    app.with_file_name(".youyi-cache")
-        .join("geodata")
-        .join(key.finalize().to_hex().as_str())
-}
-
 pub(super) async fn prepare(
     config: Option<proxy_config::GeoData>,
     base: &Path,
     directory: &Path,
+    proxy: Option<reqwest::Proxy>,
 ) -> Result<(Arc<GeoData>, Option<Refresh>)> {
     let data = Arc::new(GeoData::default());
     let settings = config.unwrap_or_default();
@@ -75,7 +59,7 @@ pub(super) async fn prepare(
                         .await
                         .context("create Geo cache directory")?;
                     refresh = Some(Refresh {
-                        client: download::client()?,
+                        client: super::config_source::http_client(proxy.clone())?,
                         assets: Vec::new(),
                         interval,
                     });

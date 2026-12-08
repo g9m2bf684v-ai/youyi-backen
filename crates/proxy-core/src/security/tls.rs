@@ -9,9 +9,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{
     certificate_pin::PinnedCertificate,
-    fingerprint::{self, BrowserHello},
+    fingerprint::{self, BrowserHello, NaiveChromeHello},
     shaped_io::TlsStream,
     switchable::{RecordSocket, Switchable},
+    trust_anchor_ids,
 };
 use crate::{Stream, transport::ProxyIo};
 
@@ -27,13 +28,29 @@ impl Connector {
         name: ServerName<'static>,
         stream: impl ProxyIo + 'static,
     ) -> Result<Stream> {
+        self.connect_and_inspect(name, stream, |_| Ok(()))
+            .await
+            .map(|(stream, ())| stream)
+    }
+
+    pub async fn connect_and_inspect<T>(
+        &self,
+        name: ServerName<'static>,
+        stream: impl ProxyIo + 'static,
+        inspect_alpn: impl FnOnce(Option<&[u8]>) -> Result<T>,
+    ) -> Result<(Stream, T)> {
         match self {
-            Self::Rustls(connector) => Ok(Box::new(connector.connect(name, stream).await?)),
+            Self::Rustls(connector) => {
+                let stream = connector.connect(name, stream).await?;
+                let negotiated = inspect_alpn(stream.get_ref().1.alpn_protocol())?;
+                Ok((Box::new(stream), negotiated))
+            }
             Self::Browser(config) => {
                 let connection = ClientConnection::new(config.clone(), name)?;
                 let mut tls = TlsStream::new(stream, connection);
                 tls.handshake().await?;
-                Ok(Box::new(tls))
+                let negotiated = inspect_alpn(tls.connection().alpn_protocol())?;
+                Ok((Box::new(tls), negotiated))
             }
         }
     }
@@ -54,6 +71,18 @@ impl Connector {
             }
         }
     }
+}
+
+pub fn with_alpn(security: &Security, name: &str) -> Security {
+    with_alpn_protocols(security, &[name])
+}
+
+pub(crate) fn with_alpn_protocols(security: &Security, names: &[&str]) -> Security {
+    let mut security = security.clone();
+    if let Security::Tls { alpn, .. } = &mut security {
+        *alpn = names.iter().map(|name| (*name).to_owned()).collect();
+    }
+    security
 }
 
 fn alpn(configured: &[String], transport: &Transport) -> Vec<Vec<u8>> {
@@ -146,21 +175,30 @@ pub(crate) fn client_config(
     Ok(config.with_no_client_auth())
 }
 
-pub(super) fn shaped_client_config(
+pub(super) fn shaped_client_config_with_ids(
     builder: shaped_tls::ConfigBuilder<shaped_tls::ClientConfig, shaped_tls::WantsVerifier>,
     ca_file: Option<&Path>,
     pin: Option<CertificatePin>,
     base: &Path,
-) -> Result<shaped_tls::ClientConfig> {
-    let builder = match pin {
-        Some(pin) => builder
+    request_ids: bool,
+) -> Result<(shaped_tls::ClientConfig, Vec<u8>)> {
+    if let Some(pin) = pin {
+        let config = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedCertificate { pin })),
-        None => builder.with_root_certificates(shaped_tls::RootCertStore {
-            roots: trust_roots(ca_file, base)?.roots,
-        }),
+            .with_custom_certificate_verifier(Arc::new(PinnedCertificate { pin }))
+            .with_no_client_auth();
+        return Ok((config, Vec::new()));
+    }
+    let roots = trust_roots(ca_file, base)?;
+    let ids = if request_ids {
+        trust_anchor_ids::requested(&roots)
+    } else {
+        Vec::new()
     };
-    Ok(builder.with_no_client_auth())
+    let config = builder
+        .with_root_certificates(shaped_tls::RootCertStore { roots: roots.roots })
+        .with_no_client_auth();
+    Ok((config, ids))
 }
 
 fn trust_roots(ca_file: Option<&Path>, base: &Path) -> Result<RootCertStore> {
@@ -179,6 +217,24 @@ pub(crate) fn connector(
     transport: &Transport,
     server: &str,
     base: &Path,
+) -> Result<(Option<Connector>, Option<ServerName<'static>>)> {
+    connector_with_profile(security, transport, server, base, false)
+}
+
+pub(crate) fn naive_connector(
+    security: &Security,
+    server: &str,
+    base: &Path,
+) -> Result<(Option<Connector>, Option<ServerName<'static>>)> {
+    connector_with_profile(security, &Transport::Raw, server, base, true)
+}
+
+fn connector_with_profile(
+    security: &Security,
+    transport: &Transport,
+    server: &str,
+    base: &Path,
+    naive: bool,
 ) -> Result<(Option<Connector>, Option<ServerName<'static>>)> {
     match security {
         Security::None => Ok((None, None)),
@@ -205,15 +261,21 @@ pub(crate) fn connector(
                     shaped_tls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()?;
-                let mut config = shaped_client_config(
+                let naive_chrome = naive && fingerprint == Fingerprint::Chrome;
+                let (mut config, anchor_ids) = shaped_client_config_with_ids(
                     builder,
                     ca_file.as_deref(),
                     *pinned_peer_cert_sha256,
                     base,
+                    naive_chrome,
                 )?;
                 config.alpn_protocols = protocols;
                 fingerprint::configure(&mut config, fingerprint);
-                config.client_hello_customizer = Some(Arc::new(BrowserHello(fingerprint)));
+                config.client_hello_customizer = Some(if naive_chrome {
+                    Arc::new(NaiveChromeHello(anchor_ids))
+                } else {
+                    Arc::new(BrowserHello(fingerprint))
+                });
                 Connector::Browser(Arc::new(config))
             };
             Ok((Some(connector), Some(name)))

@@ -50,6 +50,7 @@ impl V2Board {
         url: &str,
         token: String,
         node_type: &str,
+        proxy: Option<reqwest::Proxy>,
         identity_files: Option<(PathBuf, PathBuf)>,
         pull_interval: Option<u64>,
         push_interval: Option<u64>,
@@ -85,11 +86,14 @@ impl V2Board {
             ),
             "unsupported classic node type {node_type}"
         );
-        let client = Client::builder()
+        let mut client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(15))
-            .build()?;
+            .timeout(Duration::from_secs(15));
+        if let Some(proxy) = proxy {
+            client = client.proxy(proxy);
+        }
+        let client = client.build()?;
         Ok(Self {
             base,
             token,
@@ -155,6 +159,12 @@ impl V2Board {
             bail!("panel rejected node {id}: {message}");
         }
         Ok(Update::Changed { value, etag })
+    }
+
+    /// Check whether this panel speaks the classic UniProxy API without
+    /// touching the body cache (see `V2Node::probe`).
+    pub(crate) async fn probe(&self, id: u64) -> Result<()> {
+        self.get(id, CONFIG, None, false).await.map(|_| ())
     }
 
     async fn post<T: Serialize>(
@@ -743,67 +753,6 @@ mod tests {
         })
     }
 
-    /// The classic UniProxy payload carries the same Xray `routes` array as
-    /// the V2Node API. This is the `--panel-type=v2board-uniproxy` path.
-    #[test]
-    fn uniproxy_dns_route_becomes_a_panel_dns_rule() {
-        let node = normalize(
-            json!({
-                "server_port": 443,
-                "network": "tcp",
-                "tls": 0,
-                "base_config": {"push_interval": 60, "pull_interval": 60},
-                "routes": [
-                    {
-                        "id": 1,
-                        "match": ["domain:netflix.com", "geosite:netflix"],
-                        "action": "dns",
-                        "action_value": "1.1.1.1, 8.8.8.8"
-                    },
-                    {"id": 2, "match": ["domain:ads.example.org"], "action": "block"},
-                    {
-                        "id": 3,
-                        "match": "plain.example.org",
-                        "action": "dns",
-                        "action_value": "tcp://9.9.9.9"
-                    },
-                    {"id": 4, "match": {"bad": true}, "action": "dns", "action_value": "8.8.4.4"}
-                ]
-            }),
-            "vless",
-            None,
-            DEFAULT_PULL,
-            DEFAULT_PUSH,
-        )
-        .expect("classic node");
-        let dns = node
-            .routing
-            .expect("routing policy")
-            .dns
-            .expect("dns config");
-        // geosite needs geodata (none for classic panels) and the malformed
-        // object match is skipped, leaving the two domain rules.
-        assert_eq!(dns.rules.len(), 2);
-        assert_eq!(dns.rules[0].domain_suffixes, vec!["netflix.com"]);
-        assert_eq!(dns.rules[0].nameservers.len(), 2);
-        assert_eq!(dns.rules[1].domain_suffixes, vec!["plain.example.org"]);
-        let addresses: Vec<&str> = dns
-            .nameserver
-            .values()
-            .filter_map(|nameserver| match nameserver {
-                proxy_config::DnsNameserver::Address(address) => Some(address.as_str()),
-                proxy_config::DnsNameserver::WithOutbound(_) => None,
-            })
-            .collect();
-        for expected in ["udp://1.1.1.1:53", "udp://8.8.8.8:53", "tcp://9.9.9.9"] {
-            assert!(
-                addresses.contains(&expected),
-                "missing {expected}: {addresses:?}"
-            );
-        }
-        assert!(!addresses.iter().any(|address| address.contains("8.8.4.4")));
-    }
-
     #[test]
     fn vless_reality_is_mapped() {
         let node = normalize(
@@ -978,4 +927,66 @@ mod tests {
         assert!(speed_limit(Some(&json!(-1))).is_err());
         assert!(speed_limit(None).unwrap() == 0);
     }
+
+    /// The classic UniProxy payload carries the same Xray `routes` array as
+    /// the V2Node API. This is the `--panel-type=v2board-uniproxy` path.
+    #[test]
+    fn uniproxy_dns_route_becomes_a_panel_dns_rule() {
+        let node = normalize(
+            json!({
+                "server_port": 443,
+                "network": "tcp",
+                "tls": 0,
+                "base_config": {"push_interval": 60, "pull_interval": 60},
+                "routes": [
+                    {
+                        "id": 1,
+                        "match": ["domain:netflix.com", "geosite:netflix"],
+                        "action": "dns",
+                        "action_value": "1.1.1.1, 8.8.8.8"
+                    },
+                    {"id": 2, "match": ["domain:ads.example.org"], "action": "block"},
+                    {
+                        "id": 3,
+                        "match": "plain.example.org",
+                        "action": "dns",
+                        "action_value": "tcp://9.9.9.9"
+                    },
+                    {"id": 4, "match": {"bad": true}, "action": "dns", "action_value": "8.8.4.4"}
+                ]
+            }),
+            "vless",
+            None,
+            DEFAULT_PULL,
+            DEFAULT_PUSH,
+        )
+        .expect("classic node");
+        let dns = node
+            .routing
+            .expect("routing policy")
+            .dns
+            .expect("dns config");
+        // geosite needs geodata (none for classic panels) and the malformed
+        // object match is skipped, leaving the two domain rules.
+        assert_eq!(dns.rules.len(), 2);
+        assert_eq!(dns.rules[0].domain_suffixes, vec!["netflix.com"]);
+        assert_eq!(dns.rules[0].nameserver.names().len(), 2);
+        assert_eq!(dns.rules[1].domain_suffixes, vec!["plain.example.org"]);
+        let addresses: Vec<&str> = dns
+            .nameserver
+            .values()
+            .filter_map(|nameserver| match nameserver {
+                proxy_config::DnsNameserver::Address(address) => Some(address.as_str()),
+                proxy_config::DnsNameserver::WithOutbound(_) => None,
+            })
+            .collect();
+        for expected in ["udp://1.1.1.1:53", "udp://8.8.8.8:53", "tcp://9.9.9.9"] {
+            assert!(
+                addresses.contains(&expected),
+                "missing {expected}: {addresses:?}"
+            );
+        }
+        assert!(!addresses.iter().any(|address| address.contains("8.8.4.4")));
+    }
+
 }

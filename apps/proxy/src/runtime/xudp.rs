@@ -6,7 +6,7 @@ use proxy_core::{
     protocol::{
         Destination,
         datagram::{DatagramBuffer, DatagramLink},
-        vless::xudp,
+        xudp,
     },
     relay::Flow,
     users::Session,
@@ -159,7 +159,7 @@ async fn receive_frames(
             continue;
         }
         if let Some(global_id) = global_id {
-            if let Ok(link) = carrier.attach(frame.id, global_id, &destination) {
+            if let Ok(link) = carrier.attach(frame.id, global_id, &destination).await {
                 link.send(payload);
                 targets.insert(key, Target::Global(link));
             }

@@ -133,7 +133,7 @@ impl Client {
                 let (endpoint, index) = plan.bind(local, address, self.obfs.clone())?;
                 (endpoint, Some((plan.clone(), index)))
             }
-            _ => (super::bind(local, None, self.obfs.clone())?, None),
+            _ => (super::bind_client(local, address, self.obfs.clone())?, None),
         };
         let connection = timeout(
             AUTH_TIMEOUT,
@@ -272,13 +272,13 @@ impl UdpAssociation {
             .await
     }
 
-    pub async fn receive(&mut self) -> Result<Vec<u8>> {
+    pub async fn receive(&mut self) -> Result<(Vec<u8>, Destination)> {
         let packet = self
             .inbound
             .recv()
             .await
             .context("QUIC UDP association closed")?;
-        Ok(packet.data.into())
+        Ok((packet.data.into(), packet.destination))
     }
 }
 

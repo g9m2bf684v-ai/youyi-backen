@@ -58,10 +58,17 @@ impl Destination {
     }
 
     pub async fn read_vless(reader: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<Self> {
+        let destination = Self::read_vless_endpoint(reader).await?;
+        ensure!(destination.port > 0, "target port is zero");
+        Ok(destination)
+    }
+
+    pub(super) async fn read_vless_endpoint(
+        reader: &mut (impl AsyncRead + Unpin + ?Sized),
+    ) -> Result<Self> {
         let port = reader.read_u16().await?;
         let kind = reader.read_u8().await?;
         let host = Host::read(reader, kind, 2, 3).await?;
-        ensure!(port > 0, "target port is zero");
         Ok(Self { host, port })
     }
 
@@ -77,9 +84,9 @@ impl Destination {
 
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
         match &self.host {
-            Host::Ip(ip) => tokio::net::TcpStream::connect(SocketAddr::new(*ip, self.port)).await,
+            Host::Ip(ip) => crate::network::outbound::tcp(SocketAddr::new(*ip, self.port)).await,
             Host::Domain(domain) => {
-                tokio::net::TcpStream::connect((domain.as_str(), self.port)).await
+                crate::network::outbound::tcp_host(domain.as_str(), self.port).await
             }
         }
     }
@@ -91,7 +98,7 @@ pub(crate) async fn connect_udp_address(target: SocketAddr) -> Result<tokio::net
     } else {
         "[::]:0"
     };
-    let socket = tokio::net::UdpSocket::bind(listen).await?;
+    let socket = crate::network::outbound::udp_async(listen.parse()?, target.ip())?;
     socket.connect(target).await?;
     Ok(socket)
 }

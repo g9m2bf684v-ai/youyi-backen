@@ -1,5 +1,5 @@
 mod dat;
-mod domains;
+pub(super) mod domains;
 mod ips;
 
 use std::{
@@ -75,14 +75,14 @@ enum Matcher {
 }
 
 #[derive(Default)]
-pub(super) struct Snapshot(BTreeMap<Category, Arc<Matcher>>);
+pub(crate) struct Snapshot(BTreeMap<Category, Arc<Matcher>>);
 
 impl Snapshot {
-    pub(super) fn domain(&self, key: &Category, domain: &str) -> bool {
+    pub(crate) fn domain(&self, key: &Category, domain: &str) -> bool {
         matches!(self.0.get(key).map(Arc::as_ref), Some(Matcher::Site(matcher)) if matcher.contains(domain))
     }
 
-    pub(super) fn ip(&self, key: &Category, ip: IpAddr) -> bool {
+    pub(crate) fn ip(&self, key: &Category, ip: IpAddr) -> bool {
         matches!(self.0.get(key).map(Arc::as_ref), Some(Matcher::Ip(matcher)) if matcher.contains(ip))
     }
 }
@@ -121,18 +121,8 @@ impl GeoData {
         }
     }
 
-    pub(super) fn snapshot(&self) -> arc_swap::Guard<Arc<Snapshot>> {
+    pub(crate) fn snapshot(&self) -> arc_swap::Guard<Arc<Snapshot>> {
         self.current.load()
-    }
-
-    /// Resolve a GeoSite category for a DNS rule. The category handle stays
-    /// valid across database refreshes because matching reads the snapshot.
-    pub(crate) fn resolve_site(&self, name: &str) -> Result<Arc<Category>> {
-        self.resolve(Kind::Site, name)
-    }
-
-    pub(crate) fn matches_site(&self, category: &Category, domain: &str) -> bool {
-        self.snapshot().domain(category, domain)
     }
 
     pub(super) fn resolve(&self, kind: Kind, selector: &str) -> Result<Arc<Category>> {

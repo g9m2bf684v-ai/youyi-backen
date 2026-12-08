@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 use serde::Deserialize;
 
@@ -13,12 +17,35 @@ pub struct Config {
     pub schema_version: u32,
     #[serde(default, deserialize_with = "unique_map")]
     pub config_files: BTreeMap<String, PathBuf>,
+    pub system_proxy: Option<LocalIngress>,
+    pub tun: Option<TunSelection>,
     #[serde(default, deserialize_with = "unique_map")]
     pub remote_configs: BTreeMap<String, RemoteConfig>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
+    pub relay: Relay,
+    #[serde(default)]
     pub logging: Logging,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalIngress {
+    #[serde(default)]
+    pub enabled: bool,
+    pub config: Option<String>,
+    pub inbound: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunSelection {
+    #[serde(default)]
+    pub enabled: bool,
+    pub config: Option<String>,
+    pub inbound: Option<String>,
+    pub wintun_dll: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -103,6 +130,12 @@ pub struct Limits {
     pub relay_buffer_budget: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Relay {
+    pub splice: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelBinding {
@@ -132,6 +165,10 @@ pub enum SecretValue {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
+    Tun,
+    Redirect,
+    Tproxy,
+    Http,
     Socks5,
     Vless,
     Vmess,
@@ -141,15 +178,33 @@ pub enum Protocol {
     Tuic,
     Anytls,
     Mieru,
+    Snell,
+    Masque,
+    Naive,
     Direct,
     Reject,
+}
+
+impl Protocol {
+    pub fn supports_udp_over_tcp(self) -> bool {
+        matches!(
+            self,
+            Self::Socks5 | Self::Shadowsocks | Self::Naive | Self::Vless | Self::Vmess
+        )
+    }
+
+    pub fn is_transparent(self) -> bool {
+        matches!(self, Self::Redirect | Self::Tproxy)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inbound {
     pub protocol: Protocol,
-    pub listen: SocketAddr,
+    pub listen: Option<SocketAddr>,
+    pub tun: Option<crate::Tun>,
+    pub tproxy: Option<TproxyInbound>,
     pub user_set: Option<String>,
     pub cipher: Option<String>,
     pub password: Option<SecretValue>,
@@ -158,12 +213,38 @@ pub struct Inbound {
     pub hysteria2: Option<Hysteria2Inbound>,
     pub tuic: Option<TuicInbound>,
     pub anytls: Option<AnyTlsInbound>,
+    pub snell: Option<Snell>,
+    pub masque: Option<MasqueInbound>,
+    pub naive: Option<NaiveInbound>,
     pub mieru: Option<MieruInbound>,
     pub multiplex: Option<MultiplexInbound>,
+    #[serde(default)]
+    pub udp_over_tcp: bool,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]
     pub security: Security,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TproxyInbound {
+    pub network: Vec<TproxyNetwork>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TproxyNetwork {
+    Tcp,
+    Udp,
+}
+
+impl Default for TproxyInbound {
+    fn default() -> Self {
+        Self {
+            network: vec![TproxyNetwork::Tcp, TproxyNetwork::Udp],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -200,6 +281,46 @@ pub struct MieruSettings {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Snell {
+    pub psk: SecretValue,
+    pub version: u8,
+    pub mode: Option<SnellMode>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SnellMode {
+    Unshaped,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NaiveInbound {
+    pub homepage: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueInbound {
+    pub path: Option<String>,
+    pub username: String,
+    pub password: SecretValue,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueOutbound {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<SecretValue>,
+    pub remote_nameserver: Option<Vec<IpAddr>>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Outbound {
     /// Display name for graphical clients.
     pub name: Option<String>,
@@ -211,9 +332,12 @@ pub struct Outbound {
     pub hysteria2: Option<Hysteria2Outbound>,
     pub tuic: Option<TuicOutbound>,
     pub mieru: Option<MieruSettings>,
+    pub snell: Option<Snell>,
+    pub masque: Option<MasqueOutbound>,
     pub flow: Option<VlessFlow>,
-    pub packet_encoding: Option<VlessPacketEncoding>,
+    pub packet_encoding: Option<PacketEncoding>,
     pub multiplex: Option<MultiplexOutbound>,
+    pub udp_over_tcp: Option<crate::UdpOverTcp>,
     pub username: Option<String>,
     pub cipher: Option<String>,
     pub password: Option<SecretValue>,
@@ -225,7 +349,7 @@ pub struct Outbound {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum VlessPacketEncoding {
+pub enum PacketEncoding {
     #[default]
     Native,
     Xudp,
@@ -342,6 +466,8 @@ pub struct ProxyConfig {
     pub user_sets: BTreeMap<String, UserSet>,
     pub routing: Option<Routing>,
     pub geodata: Option<crate::GeoData>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub rule_providers: BTreeMap<String, crate::RuleProvider>,
     pub dns: Option<crate::Dns>,
 }
 
@@ -364,6 +490,8 @@ pub struct LocalUser {
 #[serde(deny_unknown_fields)]
 pub struct Routing {
     pub default_outbound: String,
+    #[serde(default)]
+    pub resolve_destination: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -395,6 +523,8 @@ pub struct Selector {
     pub source_ip_cidrs: Vec<String>,
     #[serde(default)]
     pub geosite: Vec<String>,
+    #[serde(default)]
+    pub rule_set: Vec<String>,
     #[serde(default)]
     pub geoip: Vec<String>,
     #[serde(default)]

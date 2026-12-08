@@ -11,13 +11,22 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::connections::{NodeState, Shared, connection};
+use super::connections::{NodeState, Peer, Shared, connection};
 
 pub(super) enum Bound {
     Tcp(TcpListener),
     MieruUdp(UdpSocket),
     Mkcp(UdpSocket),
+    #[cfg(target_os = "linux")]
+    Tproxy {
+        tcp: Option<TcpListener>,
+        udp: Option<UdpSocket>,
+    },
     Quic(quinn::Endpoint),
+    HttpProxy {
+        tcp: Option<TcpListener>,
+        udp: Option<quinn::Endpoint>,
+    },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -26,11 +35,28 @@ pub(super) enum SocketKind {
     MieruUdp,
     Mkcp,
     Quic,
+    HttpProxy { tcp: bool, udp: bool },
+    Tproxy { tcp: bool, udp: bool },
 }
 
 impl SocketKind {
     pub fn for_node(node: &NodeState) -> Self {
-        if node
+        if let Some((_, config)) = &node.tproxy {
+            Self::Tproxy {
+                tcp: config.network.contains(&proxy_config::TproxyNetwork::Tcp),
+                udp: config.network.contains(&proxy_config::TproxyNetwork::Udp),
+            }
+        } else if let Some(naive) = &node.naive {
+            Self::HttpProxy {
+                tcp: naive.http2,
+                udp: naive.http3.is_some(),
+            }
+        } else if let Some(masque) = &node.masque {
+            Self::HttpProxy {
+                tcp: masque.http2,
+                udp: masque.http3.is_some(),
+            }
+        } else if node
             .ingress
             .as_ref()
             .is_some_and(proxy_core::transport::Ingress::uses_mkcp)
@@ -53,7 +79,48 @@ impl SocketKind {
 impl Bound {
     pub async fn bind(address: SocketAddr, node: &NodeState) -> Result<Self> {
         Ok(match SocketKind::for_node(node) {
+            #[cfg(target_os = "linux")]
+            SocketKind::Tcp if node.protocol == proxy_config::Protocol::Redirect => {
+                Self::Tcp(super::transparent::listen_tcp(address, false)?)
+            }
             SocketKind::Tcp => Self::Tcp(TcpListener::bind(address).await?),
+            SocketKind::HttpProxy { tcp, .. } => {
+                let http3 = node
+                    .naive
+                    .as_ref()
+                    .and_then(|server| server.http3.as_ref())
+                    .or_else(|| {
+                        node.masque
+                            .as_ref()
+                            .and_then(|server| server.http3.as_ref())
+                    });
+                let tcp = if tcp {
+                    Some(TcpListener::bind(address).await?)
+                } else {
+                    None
+                };
+                let address = match &tcp {
+                    Some(tcp) => tcp.local_addr()?,
+                    None => address,
+                };
+                let udp = http3
+                    .map(|config| {
+                        proxy_core::protocol::quic::bind(address, Some(config.clone()), None)
+                    })
+                    .transpose()?;
+                Self::HttpProxy { tcp, udp }
+            }
+            #[cfg(target_os = "linux")]
+            SocketKind::Tproxy { tcp, udp } => Self::Tproxy {
+                tcp: tcp
+                    .then(|| super::transparent::listen_tcp(address, true))
+                    .transpose()?,
+                udp: udp
+                    .then(|| super::transparent::listen_udp(address))
+                    .transpose()?,
+            },
+            #[cfg(not(target_os = "linux"))]
+            SocketKind::Tproxy { .. } => anyhow::bail!("TPROXY requires Linux"),
             SocketKind::Mkcp => Self::Mkcp(UdpSocket::bind(address).await?),
             SocketKind::MieruUdp => Self::MieruUdp(UdpSocket::bind(address).await?),
             SocketKind::Quic => Self::Quic(match &node.quic {
@@ -69,6 +136,9 @@ impl Bound {
         match self {
             Self::Tcp(_) | Self::MieruUdp(_) | Self::Mkcp(_) => None,
             Self::Quic(endpoint) => Some(endpoint.clone()),
+            Self::HttpProxy { udp, .. } => udp.clone(),
+            #[cfg(target_os = "linux")]
+            Self::Tproxy { .. } => None,
         }
     }
 
@@ -79,6 +149,52 @@ impl Bound {
         cancellation: CancellationToken,
     ) {
         match self {
+            Self::HttpProxy { tcp, udp } => {
+                tokio::join!(
+                    async {
+                        if let Some(tcp) = tcp {
+                            serve_tcp(tcp, state.clone(), shared.clone(), cancellation.clone())
+                                .await;
+                        }
+                    },
+                    async {
+                        if let Some(udp) = udp {
+                            super::http3::serve(
+                                udp,
+                                state.clone(),
+                                shared.clone(),
+                                cancellation.clone(),
+                            )
+                            .await;
+                        }
+                    },
+                );
+            }
+            #[cfg(target_os = "linux")]
+            Self::Tproxy { tcp, udp } => {
+                let node = state.borrow().clone();
+                tokio::join!(
+                    async {
+                        if let Some(socket) = tcp {
+                            serve_tcp(socket, state, Arc::clone(&shared), cancellation.clone())
+                                .await;
+                        }
+                    },
+                    async {
+                        if let Some(socket) = udp
+                            && let Err(error) = super::transparent::serve_udp(
+                                socket,
+                                node,
+                                Arc::clone(&shared),
+                                cancellation.clone(),
+                            )
+                            .await
+                        {
+                            log::warn!("TPROXY UDP listener stopped: {error:#}");
+                        }
+                    },
+                );
+            }
             Self::Tcp(listener) => serve_tcp(listener, state, shared, cancellation).await,
             Self::Mkcp(socket) => super::mkcp::serve(socket, state, shared, cancellation).await,
             Self::MieruUdp(socket) => {
@@ -118,6 +234,9 @@ async fn serve_tcp(
                         carriers.spawn(async move {
                             let node = states.borrow().clone();
                             let Some(ingress) = &node.ingress else { return; };
+                            let local = (node.protocol == proxy_config::Protocol::Socks5)
+                                .then(|| socket.local_addr().ok())
+                                .flatten();
                             let accepted = timeout(shared.handshake, ingress.accept(socket, shared.handshake)).await;
                             match accepted {
                                 Ok(Ok(Incoming::One(stream))) if node.mieru.is_some() => {
@@ -133,7 +252,7 @@ async fn serve_tcp(
                                     }
                                 }
                                 Ok(Ok(Incoming::One(stream))) => {
-                                    if let Err(error) = connection(node, shared, stream, peer, cancellation, carrier, move || drop(handshake)).await {
+                                    if let Err(error) = connection(node, shared, stream, Peer { remote: peer, local }, cancellation, carrier, move || drop(handshake)).await {
                                         log::debug!("connection from {peer}: {error:#}");
                                     }
                                 }
@@ -141,7 +260,7 @@ async fn serve_tcp(
                                     drop(handshake);
                                     let _carrier = carrier;
                                     log::debug!("REALITY fallback from {peer}: {reason:#}");
-                                    if let Ok(Ok(mut remote)) = timeout(shared.connect, tokio::net::TcpStream::connect(&target)).await {
+                                    if let Ok(Ok(mut remote)) = timeout(shared.connect, proxy_core::network::outbound::tcp_authority(&target)).await {
                                         tokio::select! {
                                             _ = cancellation.cancelled() => {}
                                             _ = proxy_core::relay::relay(&mut *stream, &mut remote, &shared.budget, shared.idle, None, |_, _| {}) => {}
@@ -180,7 +299,7 @@ async fn serve_tcp(
                                                             authenticate();
                                                         }
                                                     };
-                                                    if let Err(error) = connection(node, shared, stream.stream, peer, cancellation, permit, on_auth).await {
+                                                    if let Err(error) = connection(node, shared, stream.stream, Peer { remote: peer, local }, cancellation, permit, on_auth).await {
                                                         log::debug!("connection from {peer}: {error:#}");
                                                     }
                                                 });

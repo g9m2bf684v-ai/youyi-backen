@@ -111,6 +111,25 @@ pub(crate) fn client_config(
     h3: bool,
     controller: Congestion,
 ) -> Result<(ClientConfig, String)> {
+    client_config_with_profile(security, server, base, h3, controller, false)
+}
+
+pub(crate) fn naive_client_config(
+    security: &Security,
+    server: &str,
+    base: &Path,
+) -> Result<(ClientConfig, String)> {
+    client_config_with_profile(security, server, base, false, Congestion::Cubic, true)
+}
+
+fn client_config_with_profile(
+    security: &Security,
+    server: &str,
+    base: &Path,
+    h3: bool,
+    controller: Congestion,
+    naive: bool,
+) -> Result<(ClientConfig, String)> {
     let Security::Tls {
         ca_file,
         pinned_peer_cert_sha256,
@@ -138,6 +157,7 @@ pub(crate) fn client_config(
             *pinned_peer_cert_sha256,
             base,
             alpn,
+            naive,
         )?,
     };
     let mut config = ClientConfig::new(crypto);
@@ -195,7 +215,26 @@ pub fn bind(
     server: Option<ServerConfig>,
     obfs: Option<Arc<str>>,
 ) -> Result<Endpoint> {
-    let socket = UdpSocket::bind(addr)?;
+    endpoint(UdpSocket::bind(addr)?, server, obfs)
+}
+
+pub(crate) fn bind_client(
+    local: SocketAddr,
+    target: SocketAddr,
+    obfs: Option<Arc<str>>,
+) -> Result<Endpoint> {
+    endpoint(
+        crate::network::outbound::udp(local, target.ip())?,
+        None,
+        obfs,
+    )
+}
+
+fn endpoint(
+    socket: UdpSocket,
+    server: Option<ServerConfig>,
+    obfs: Option<Arc<str>>,
+) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().context("QUIC requires a Tokio runtime")?;
     let mut config = quinn::EndpointConfig::default();
     if let Some(password) = obfs {

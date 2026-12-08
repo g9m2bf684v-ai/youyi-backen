@@ -34,7 +34,7 @@ pub(super) fn load_or_create(
     let common_name = names
         .first()
         .cloned()
-        .unwrap_or_else(|| "Youyi node".into());
+        .unwrap_or_else(|| "Oxrift node".into());
     let mut params = CertificateParams::new(names).context("invalid managed TLS server names")?;
     params
         .distinguished_name

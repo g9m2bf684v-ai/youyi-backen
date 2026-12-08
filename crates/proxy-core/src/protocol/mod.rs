@@ -1,15 +1,21 @@
 pub mod address;
 pub mod anytls;
 pub mod datagram;
+pub(crate) mod http_proxy;
 pub mod hysteria2;
+pub mod masque;
 pub mod mieru;
 pub mod mux;
+pub mod naive;
 pub mod quic;
 pub mod shadowsocks;
+pub mod snell;
 pub mod socks5;
 pub mod trojan;
 pub mod tuic;
+pub mod uot;
 pub mod vless;
 pub mod vmess;
+pub mod xudp;
 
 pub use address::Destination;

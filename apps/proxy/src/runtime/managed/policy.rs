@@ -5,6 +5,7 @@ use panel_adapters::RoutingPolicy;
 use proxy_core::routing::{
     Router,
     geodata::{GeoData, MissingCategory},
+    rule_sets::RuleSets,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -29,12 +30,13 @@ impl Geodata {
         &self,
         mut policy: Option<RoutingPolicy>,
         cache: &Path,
+        proxy: Option<reqwest::Proxy>,
     ) -> Result<(Arc<Router>, Option<Candidate>)> {
         let settings = policy.as_mut().and_then(|policy| policy.geodata.take());
         if settings == self.settings {
             return Ok((compile(policy, &self.data).await?, None));
         }
-        let (data, mut refresh) = geodata::prepare(settings.clone(), Path::new("."), cache)
+        let (data, mut refresh) = geodata::prepare(settings.clone(), Path::new("."), cache, proxy)
             .await
             .context("assigned Geo data sources")?;
 
@@ -123,6 +125,7 @@ async fn compile(policy: Option<RoutingPolicy>, data: &Arc<GeoData>) -> Result<A
             policy.dns,
             Path::new("."),
             &data,
+            &Arc::new(RuleSets::default()),
         )
         .map(Arc::new)
         .context("invalid assigned routing and DNS policy")

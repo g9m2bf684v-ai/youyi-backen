@@ -19,6 +19,32 @@ pub fn load(path: &Path) -> Result<Config> {
         "unsupported schema_version in {}",
         path.display()
     );
+    if let Some(selection) = &config.system_proxy
+        && selection.enabled
+    {
+        validate_selection(
+            &config,
+            "system_proxy",
+            selection.config.as_deref(),
+            selection.inbound.as_deref(),
+        )?;
+    }
+    if let Some(selection) = &config.tun {
+        if let Some(dll) = &selection.wintun_dll {
+            ensure!(
+                !dll.as_os_str().is_empty(),
+                "tun.wintun_dll requires a file path"
+            );
+        }
+        if selection.enabled {
+            validate_selection(
+                &config,
+                "tun",
+                selection.config.as_deref(),
+                selection.inbound.as_deref(),
+            )?;
+        }
+    }
     for (name, remote) in &config.remote_configs {
         match remote {
             RemoteConfig::V2node(panel) => {
@@ -34,6 +60,24 @@ pub fn load(path: &Path) -> Result<Config> {
                 if let Some(value) = &panel.max_user_staleness {
                     parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
                 }
+                validate_panel_tls(panel.tls.as_ref(), &field)?;
+            }
+            RemoteConfig::V2board(panel) => {
+                let field = format!("remote_configs.{name}");
+                let mut ids = HashSet::new();
+                ensure!(!panel.node_ids.is_empty(), "{field}.node_ids is empty");
+                for &id in &panel.node_ids {
+                    ensure!(
+                        id > 0 && ids.insert(id),
+                        "invalid or duplicate ID in {field}.node_ids"
+                    );
+                }
+                validate_classic_node_type(&panel.node_type, &field)?;
+                if let Some(value) = &panel.max_user_staleness {
+                    parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
+                }
+                validate_panel_tls(panel.tls.as_ref(), &field)?;
+                validate_intervals(panel.pull_interval, panel.push_interval, &field)?;
             }
             RemoteConfig::Auto(panel) => {
                 let field = format!("remote_configs.{name}");
@@ -46,78 +90,75 @@ pub fn load(path: &Path) -> Result<Config> {
                     );
                 }
                 if let Some(node_type) = &panel.node_type {
-                    ensure!(
-                        matches!(
-                            node_type.as_str(),
-                            "vless"
-                                | "vmess"
-                                | "trojan"
-                                | "shadowsocks"
-                                | "hysteria2"
-                                | "tuic"
-                                | "anytls"
-                                | "mieru"
-                        ),
-                        "{field}.node_type must be one of vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, mieru"
-                    );
+                    validate_classic_node_type(node_type, &field)?;
                 }
                 if let Some(value) = &panel.max_user_staleness {
                     parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
                 }
-                for (key, value) in [
-                    ("pull_interval", panel.pull_interval),
-                    ("push_interval", panel.push_interval),
-                ] {
-                    if let Some(seconds) = value {
-                        ensure!(
-                            (10..=86_400).contains(&seconds),
-                            "{field}.{key} must be between 10 and 86400 seconds"
-                        );
-                    }
-                }
-            }
-            RemoteConfig::V2board(panel) => {
-                let field = format!("remote_configs.{name}");
-                let mut ids = HashSet::new();
-                ensure!(!panel.node_ids.is_empty(), "{field}.node_ids is empty");
-                for &id in &panel.node_ids {
-                    ensure!(
-                        id > 0 && ids.insert(id),
-                        "invalid or duplicate ID in {field}.node_ids"
-                    );
-                }
-                ensure!(
-                    matches!(
-                        panel.node_type.as_str(),
-                        "vless"
-                            | "vmess"
-                            | "trojan"
-                            | "shadowsocks"
-                            | "hysteria2"
-                            | "tuic"
-                            | "anytls"
-                            | "mieru"
-                    ),
-                    "{field}.node_type must be one of vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, mieru"
-                );
-                if let Some(value) = &panel.max_user_staleness {
-                    parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
-                }
-                for (key, value) in [
-                    ("pull_interval", panel.pull_interval),
-                    ("push_interval", panel.push_interval),
-                ] {
-                    if let Some(seconds) = value {
-                        ensure!(
-                            (10..=86_400).contains(&seconds),
-                            "{field}.{key} must be between 10 and 86400 seconds"
-                        );
-                    }
-                }
+                validate_panel_tls(panel.tls.as_ref(), &field)?;
+                validate_intervals(panel.pull_interval, panel.push_interval, &field)?;
             }
         }
     }
     Ok(config)
+}
+
+fn validate_classic_node_type(node_type: &str, field: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            node_type,
+            "vless"
+                | "vmess"
+                | "trojan"
+                | "shadowsocks"
+                | "hysteria2"
+                | "tuic"
+                | "anytls"
+                | "mieru"
+        ),
+        "{field}.node_type must be one of vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, mieru"
+    );
+    Ok(())
+}
+
+fn validate_intervals(pull: Option<u64>, push: Option<u64>, field: &str) -> Result<()> {
+    for (key, value) in [("pull_interval", pull), ("push_interval", push)] {
+        if let Some(seconds) = value {
+            ensure!(
+                (10..=86_400).contains(&seconds),
+                "{field}.{key} must be between 10 and 86400 seconds"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_panel_tls(tls: Option<&crate::LocalTls>, field: &str) -> Result<()> {
+    if let Some(tls) = tls {
+        ensure!(
+            !tls.cert_file.as_os_str().is_empty() && !tls.key_file.as_os_str().is_empty(),
+            "{field}.tls requires cert_file and key_file"
+        );
+    }
+    Ok(())
+}
+
+fn validate_selection(
+    config: &Config,
+    field: &str,
+    source: Option<&str>,
+    inbound: Option<&str>,
+) -> Result<()> {
+    let source = source.with_context(|| format!("{field}.config is required"))?;
+    ensure!(
+        config.config_files.contains_key(source),
+        "{field}.config references unknown instance {source:?}"
+    );
+    ensure!(
+        inbound.is_some_and(|name| !name.is_empty()),
+        "{field}.inbound is required"
+    );
+    Ok(())
 }
 
 pub fn load_proxy(path: &Path) -> Result<ProxyConfig> {
@@ -131,6 +172,42 @@ pub fn load_proxy(path: &Path) -> Result<ProxyConfig> {
 impl ProxyConfig {
     fn validate(&self) -> Result<()> {
         for (name, inbound) in &self.inbounds {
+            ensure!(
+                !inbound.udp_over_tcp || inbound.protocol.supports_udp_over_tcp(),
+                "inbounds.{name}.udp_over_tcp is unsupported for this protocol"
+            );
+            match (inbound.protocol, &inbound.tun, inbound.listen) {
+                (crate::Protocol::Tun, Some(tun), None) => {
+                    tun.validate()
+                        .with_context(|| format!("inbounds.{name}.tun"))?;
+                    ensure!(
+                        inbound.user_set.is_none()
+                            && inbound.cipher.is_none()
+                            && inbound.password.is_none()
+                            && inbound.server_key.is_none()
+                            && inbound.decryption.is_none()
+                            && inbound.hysteria2.is_none()
+                            && inbound.tuic.is_none()
+                            && inbound.tproxy.is_none()
+                            && inbound.anytls.is_none()
+                            && inbound.snell.is_none()
+                            && inbound.masque.is_none()
+                            && inbound.naive.is_none()
+                            && inbound.mieru.is_none()
+                            && inbound.multiplex.is_none()
+                            && matches!(inbound.transport, Transport::Raw)
+                            && matches!(inbound.security, Security::None),
+                        "inbounds.{name} uses unsupported TUN settings"
+                    );
+                }
+                (crate::Protocol::Tun, _, _) => {
+                    bail!("inbounds.{name} requires tun settings without listen")
+                }
+                (_, None, Some(_)) => {}
+                _ => bail!(
+                    "inbounds.{name} requires listen and only TUN inbounds accept tun settings"
+                ),
+            }
             validate_inbound_layers(&inbound.transport, &inbound.security)
                 .with_context(|| format!("inbounds.{name}"))?;
             if let Some(set) = &inbound.user_set {

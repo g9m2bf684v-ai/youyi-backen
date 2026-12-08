@@ -5,7 +5,7 @@ use crate::protocol::{Destination, address::Host};
 
 pub const MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 
-pub(super) fn connected_target(destination: &Destination) -> Vec<u8> {
+pub fn connected_target(destination: &Destination) -> Vec<u8> {
     let mut bytes = super::encode_target(&Destination {
         host: Host::Domain(MAGIC_HOST.to_owned()),
         port: 0,
@@ -55,4 +55,21 @@ pub async fn write_packet(
     writer.write_all(&output).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Destination, address::Host, uot};
+
+    #[test]
+    fn legacy_target_matches_uot_v2_request() {
+        let destination = Destination {
+            host: Host::Domain("example.com".to_owned()),
+            port: 443,
+        };
+        let mut expected = crate::protocol::anytls::encode_target(&uot::service(uot::Version::V2));
+        uot::write_fixed_request(&destination, &mut expected).unwrap();
+        assert_eq!(connected_target(&destination), expected);
+    }
 }

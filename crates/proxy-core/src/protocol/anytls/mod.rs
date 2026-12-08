@@ -1,6 +1,8 @@
 mod client;
 mod padding;
 mod session;
+/// YouYi legacy UDP-over-TCP framing. Wire-compatible with [`super::uot`]
+/// v2 (`sp.v2.udp-over-tcp.arpa`); kept public for existing integrations.
 pub mod udp;
 
 use std::collections::HashMap;
@@ -55,10 +57,9 @@ async fn send_authentication(
 }
 
 pub async fn read_target(stream: &mut Stream) -> Result<Destination> {
-    use crate::protocol::address::Host;
     let target = Destination::read_socks_endpoint(&mut **stream).await?;
     ensure!(
-        target.port > 0 || matches!(&target.host, Host::Domain(name) if name == udp::MAGIC_HOST),
+        target.port > 0 || super::uot::version(&target) == Some(super::uot::Version::V2),
         "AnyTLS target port is zero"
     );
     Ok(target)

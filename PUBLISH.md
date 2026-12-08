@@ -43,21 +43,21 @@ Tạo `SHA256SUMS`:
 
    ```toml
    [workspace.package]
-   version = "1.0.2"
+   version = "1.1.0"
    ```
 
 2. Push `main`, sau đó tạo tag trùng version:
 
    ```bash
-   git tag v1.0.2
-   git push origin v1.0.2
+   git tag v1.1.0
+   git push origin v1.1.0
    ```
 
 3. Workflow `.github/workflows/build.yml` sẽ:
    - build `youyi-linux-amd64` và `youyi-linux-arm64`;
    - chạy smoke test: `youyi check`, `install.sh --dry-run`, cài systemd thật,
      `add`, `update`;
-   - tạo release `v1.0.2` kèm `SHA256SUMS`, `install.sh`, `LICENSE`.
+   - tạo release `v1.1.0` kèm `SHA256SUMS`, `install.sh`, `LICENSE`.
 
 4. Kiểm tra:
 

@@ -13,6 +13,9 @@ const protocols = [
   ['Shadowsocks', 'shadowsocks'],
   ['Hysteria2', 'hysteria2'],
   ['TUIC', 'tuic'],
+  ['Snell', 'snell'],
+  ['MASQUE', 'masque'],
+  ['NaïveProxy', 'naive'],
 ] as const
 
 export default defineConfig({
@@ -35,8 +38,9 @@ export default defineConfig({
         text: '开始使用',
         items: [
           { text: 'Linux 一键安装', link: installGuide },
-          { text: '全局配置', link: '/configuration' },
-          { text: '完整配置示例', link: '/configuration-example' },
+          { text: '配置参考', link: '/configuration' },
+          { text: '系统代理', link: '/system-proxy' },
+          { text: '推荐配置示例', link: '/configuration-example' },
           { text: 'V2Node 面板接入', link: '/panels/v2node' },
         ],
       },
@@ -53,6 +57,10 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: '通用字段', link: '/inbounds/README' },
+          { text: 'HTTP', link: '/inbounds/http' },
+          { text: 'TUN', link: '/inbounds/tun' },
+          { text: 'REDIRECT', link: '/inbounds/redirect' },
+          { text: 'TPROXY', link: '/inbounds/tproxy' },
           ...protocols.map(([text, name]) => ({ text, link: `/inbounds/${name}` })),
         ],
       },
@@ -61,6 +69,7 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: '通用字段', link: '/outbounds/README' },
+          { text: 'HTTP', link: '/outbounds/http' },
           { text: '直连', link: '/outbounds/direct' },
           { text: '拒绝', link: '/outbounds/reject' },
           ...protocols.map(([text, name]) => ({ text, link: `/outbounds/${name}` })),

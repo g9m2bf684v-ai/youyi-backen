@@ -336,7 +336,7 @@ bash /tmp/youyi.sh add \
 - Không truyền `--node-type` cho v2node.
 - Mặc định TLS của v2node do panel quyết định. Nếu panel chỉ gửi `server_name`
   và bạn có cert riêng, thêm `--cert-mode=file --cert-file=... --key-file=...`
-  (v1.0.2 hỗ trợ cert local cho cả v2node).
+  (v1.1.0 hỗ trợ cert local cho cả v2node).
 - `add` dùng lại panel URL/token đang lưu; hiện dùng chung một token cho các node.
 - Cấu hình sẽ có `node_237` (`interface: v2board`) và `node_300`
   (`interface: v2node`); cả hai chạy trong cùng service.

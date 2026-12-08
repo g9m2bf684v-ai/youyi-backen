@@ -37,11 +37,12 @@ impl AutoPanel {
         url: &str,
         token: String,
         node_type: Option<String>,
+        proxy: Option<reqwest::Proxy>,
         identity: Option<(PathBuf, PathBuf)>,
         pull_interval: Option<u64>,
         push_interval: Option<u64>,
     ) -> Result<Self> {
-        let v2node = V2Node::new(url, token.clone(), identity.clone())
+        let v2node = V2Node::new(url, token.clone(), proxy.clone(), identity.clone())
             .context("V2Node interface")?;
         let classic = match &node_type {
             Some(node_type) => Some(
@@ -49,6 +50,7 @@ impl AutoPanel {
                     url,
                     token,
                     node_type,
+                    proxy,
                     identity,
                     pull_interval,
                     push_interval,
@@ -80,13 +82,13 @@ impl AutoPanel {
         if let Some(mode) = self.cached(id).await {
             return Ok(mode);
         }
-        match self.v2node.node(id, None).await {
+        match self.v2node.probe(id).await {
             Ok(_) => {
                 self.remember(id, Mode::V2Node).await;
                 Ok(Mode::V2Node)
             }
             Err(v2node) => match &self.classic {
-                Some(classic) => match classic.node(id, None).await {
+                Some(classic) => match classic.probe(id).await {
                     Ok(_) => {
                         self.remember(id, Mode::Classic).await;
                         Ok(Mode::Classic)

@@ -4,30 +4,63 @@ pub use client::{Client, Datagrams};
 
 use std::net::SocketAddr;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{Destination, address::Host};
+use super::{Destination, address::Host, uot};
 
 pub enum Request {
     Connect(Destination),
     Associate,
 }
 
-pub async fn request(
+pub async fn request<T>(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
-) -> Result<Request> {
+    authenticate: Option<impl FnOnce(&[u8], &[u8]) -> Result<T>>,
+) -> Result<(Request, Option<T>)> {
     ensure!(stream.read_u8().await? == 5, "invalid SOCKS version");
     let length = stream.read_u8().await? as usize;
     let mut methods = [0; 255];
     stream.read_exact(&mut methods[..length]).await?;
-    if !methods[..length].contains(&0) {
+    let method = if authenticate.is_some() { 2 } else { 0 };
+    if !methods[..length].contains(&method) {
         stream.write_all(&[5, 255]).await?;
-        anyhow::bail!("SOCKS client does not accept no-authentication mode");
+        stream.flush().await?;
+        bail!("SOCKS client does not support the configured authentication method");
     }
-    stream.write_all(&[5, 0]).await?;
+    stream.write_all(&[5, method]).await?;
     stream.flush().await?;
-    read_command(stream).await
+    let account = if let Some(verify) = authenticate {
+        Some(authenticate_user(stream, verify).await?)
+    } else {
+        None
+    };
+    Ok((read_command(stream).await?, account))
+}
+
+async fn authenticate_user<T>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
+    verify: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+) -> Result<T> {
+    let account = async {
+        ensure!(
+            stream.read_u8().await? == 1,
+            "invalid SOCKS5 authentication version"
+        );
+        let mut name = [0; 255];
+        let name_length = stream.read_u8().await? as usize;
+        ensure!(name_length != 0, "empty SOCKS5 username");
+        stream.read_exact(&mut name[..name_length]).await?;
+        let mut password = [0; 255];
+        let password_length = stream.read_u8().await? as usize;
+        ensure!(password_length != 0, "empty SOCKS5 password");
+        stream.read_exact(&mut password[..password_length]).await?;
+        verify(&name[..name_length], &password[..password_length])
+    }
+    .await;
+    stream.write_all(&[1, u8::from(account.is_err())]).await?;
+    stream.flush().await?;
+    account
 }
 
 pub async fn read_command(
@@ -36,7 +69,11 @@ pub async fn read_command(
     let mut header = [0; 3];
     stream.read_exact(&mut header).await?;
     match header {
-        [5, 1, 0] => Ok(Request::Connect(Destination::read_socks(stream).await?)),
+        [5, 1, 0] => {
+            let target = Destination::read_socks_endpoint(stream).await?;
+            uot::validate_stream_target(&target)?;
+            Ok(Request::Connect(target))
+        }
         [5, 3, 0] => {
             Destination::read_socks_endpoint(stream).await?;
             Ok(Request::Associate)

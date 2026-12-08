@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Result;
 use proxy_core::{
-    protocol::{Destination, datagram::DatagramLink, vless::xudp::GlobalId},
+    protocol::{Destination, datagram::DatagramLink, xudp::GlobalId},
     relay::Flow,
     users::Session,
 };
@@ -41,6 +41,7 @@ struct Key {
     peer_ip: IpAddr,
     destination: Destination,
     route: Option<String>,
+    direct_address: Option<SocketAddr>,
 }
 
 struct Channel {
@@ -107,22 +108,26 @@ pub(super) struct Carrier<'a> {
 }
 
 impl Carrier<'_> {
-    pub fn attach(
+    pub async fn attach(
         &self,
         id: u16,
         global: GlobalId,
         destination: &Destination,
     ) -> Result<Attachment> {
-        let route = self
-            .node
-            .router
-            .udp_route_name(&self.node.name, self.peer, destination)?;
+        let route = timeout(
+            self.shared.connect,
+            self.node
+                .router
+                .udp_route(&self.node.name, self.peer, destination),
+        )
+        .await??;
         let key = Key {
             account: self.user.uuid(),
             id: global,
             peer_ip: self.peer.ip(),
             destination: destination.clone(),
-            route: route.map(str::to_owned),
+            route: route.name().map(str::to_owned),
+            direct_address: route.matched_direct_address(),
         };
         let binding = Arc::new(Binding {
             id,
@@ -164,8 +169,6 @@ impl Carrier<'_> {
         sessions.insert(key, channel.clone());
         let shared = self.shared.clone();
         let router = self.node.router.clone();
-        let name = self.node.name.clone();
-        let peer = self.peer;
         let destination = destination.clone();
         let registry_shutdown = registry.shutdown.clone();
         let removed = channel.removed.clone();
@@ -173,7 +176,8 @@ impl Carrier<'_> {
             let _cleanup = cleanup;
             let _permit = permit;
             let forward = async {
-                let link = timeout(shared.connect, router.udp(&name, peer, &destination)).await??;
+                let link =
+                    timeout(shared.connect, router.open_udp(route, &destination, None)).await??;
                 forward(link, &destination, receive, current, &shared).await
             };
             tokio::select! {

@@ -52,7 +52,7 @@ remote_configs:
 
 [Shadowsocks](../inbounds/shadowsocks.md) 支持经典 AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`）和 AEAD-2022 AES。经典 AEAD 使用订阅中的用户 UUID 作为密码，AEAD-2022 AES 使用节点密钥和用户密钥。两种模式都按用户统计流量，在同一端口监听 TCP 和 UDP。
 
-普通 VLESS 和 VMess 节点可通过面板下发的 `oxrift_multiplex` 接受 [sing-mux](../multiplex.md#v2node-托管节点)。
+支持多路复用的面板通过 `oxrift_multiplex` 为普通 VLESS 和 VMess 节点开启 sing-mux，字段见 [VLESS 入站](../inbounds/vless.md#多路复用)和 [VMess 入站](../inbounds/vmess.md#多路复用)。省略时关闭。新子流使用当前节点路由，已转发的子流沿用建立时选定的出站。
 
 VLESS Encryption 在面板的节点设置中启用。加密模式、票据有效期、服务端填充和私钥随节点配置下发。客户端使用面板订阅中的配对参数。
 
@@ -85,9 +85,18 @@ routing:
 
 ### 指定 DNS 服务器进行解析
 
-面板「路由管理」中的原版 Xray 规则会一并读取：`action` 为 `dns`（面板显示“指定DNS服务器进行解析”）的规则转换成 `dns.rules`，命中的域名改用 `action_value` 中的上游解析，未命中的域名继续使用 `direct_nameserver` 或系统解析器。`action_value` 支持 `1.1.1.1`、`8.8.8.8:53`、`tcp://`、`tls://`、`https://…/dns-query`、`https+local://…` 以及逗号分隔的多个上游（按顺序尝试）。
+面板「路由管理」中的原版 Xray 规则会一并读取：`action` 为 `dns`（面板显示
+“指定DNS服务器进行解析”）的规则转换成 `dns.rules`，命中的域名改用
+`action_value` 中的上游解析，未命中的域名继续使用 `direct_nameserver` 或系统
+解析器。`action_value` 支持 `1.1.1.1`、`8.8.8.8:53`、`tcp://`、`tls://`、
+`https://…/dns-query`、`https+local://…` 以及逗号分隔的多个上游（8.12 会并发
+查询，采用第一个有效应答）。
 
-`match` 支持 `domain:`（默认）、`full:`、`keyword:`、`regexp:` 和 `geosite:`；`geosite:` 需要面板同时下发 `geodata`。其他原版动作（`block`、`route` 等）没有 Oxrift 的等价形式，仍要在 Oxrift 策略里重建，节点日志会按动作类型提示一次。面板返回 Oxrift 格式时如果省略了 `routes`，节点会在配置更新时额外请求一次默认格式以取得这些 DNS 规则。
+`match` 支持 `domain:`（默认）、`full:`、`keyword:`、`regexp:` 和 `geosite:`；
+`geosite:` 需要面板同时下发 `geodata`。其他原版动作（`block`、`route` 等）没有
+Oxrift 的等价形式，仍要在 Oxrift 策略里重建，节点日志会按动作类型提示一次。
+面板返回 Oxrift 格式时如果省略了 `routes`，节点会在配置更新时额外请求一次默认
+格式以取得这些 DNS 规则。
 
 ## Geo 路由
 
@@ -118,7 +127,7 @@ dns:
     office: "udp://192.0.2.53:53"  # “office”为可自定义的上游名
 ```
 
-节点从支持托管 DNS 的面板收到 `dns` 时，使用该段配置解析目标和代理节点地址。上游的 `via` 引用同一份策略里的出站。每个托管节点使用自己的 DNS 缓存。省略或移除 `dns` 时，节点使用系统解析器。各面板连接的配置相互独立。
+节点从支持托管 DNS 的面板收到 `dns` 时，使用该段配置解析目标和代理节点地址。使用 `h3://` 或 `quic://` 上游时，面板也需支持保存相应地址。上游的 `via` 引用同一份策略里的出站。每个托管节点使用自己的 DNS 缓存。省略或移除 `dns` 时，节点使用系统解析器。各面板连接的配置相互独立。
 
 DNS 随路由和出站一起校验并更新。新的连接和 UDP 会话使用更新后的配置，已建立的会话继续使用建立时的配置。
 

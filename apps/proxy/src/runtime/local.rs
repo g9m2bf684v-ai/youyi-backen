@@ -3,36 +3,70 @@ use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use proxy_config::{Inbound, Protocol, ProxyConfig, Security, Transport, UserSet};
 use proxy_core::{
-    routing::{Router, geodata::GeoData},
+    routing::{Router, geodata::GeoData, rule_sets::RuleSets},
     transport::Ingress,
     users::{UserSpec, Users},
 };
 
-use super::{anytls, connections::NodeState, geodata, mieru, parse_speed, passwords, quic};
+use super::{
+    anytls, config_source, connections::NodeState, geodata, mieru, naive, parse_speed, passwords,
+    quic, rule_providers,
+};
 
 pub(super) struct Prepared {
+    pub name: String,
+    pub tunnels: Vec<(String, proxy_config::Tun)>,
+    pub router: Arc<Router>,
+    pub fake_ip: Option<Arc<proxy_core::dns::FakeIp>>,
     pub listeners: Vec<(SocketAddr, Arc<NodeState>)>,
     pub refresh: Option<(Arc<GeoData>, geodata::Refresh)>,
+    pub rules: (Arc<RuleSets>, Vec<rule_providers::Remote>),
 }
 
-pub(super) async fn prepare(source: &str, path: &Path, cache: &Path) -> Result<Prepared> {
+pub(super) async fn prepare(
+    source: &str,
+    path: &Path,
+    config: ProxyConfig,
+    app_path: &Path,
+    proxy: Option<reqwest::Proxy>,
+) -> Result<Prepared> {
     let ProxyConfig {
         inbounds,
         outbounds,
         user_sets,
         routing,
         geodata,
-        dns,
-    } = proxy_config::load_proxy(path)?;
+        rule_providers,
+        mut dns,
+    } = config;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let (data, mut refresh) = geodata::prepare(geodata, base, cache).await?;
-    let router = Arc::new(Router::with_dns(routing, outbounds, dns, base, &data)?);
-    let listeners = inbounds
+    let geo_cache = config_source::cache_directory(app_path, "geodata", "local", source);
+    let rule_cache = config_source::cache_directory(app_path, "rule-providers", "local", source);
+    let (data, mut refresh) = geodata::prepare(geodata, base, &geo_cache, proxy.clone()).await?;
+    let rules = rule_providers::prepare(rule_providers, base, &rule_cache, proxy).await?;
+    let fake_ip = dns
+        .as_mut()
+        .and_then(|settings| settings.fake_ip.take())
+        .filter(|settings| settings.enabled)
+        .map(proxy_core::dns::FakeIp::new)
+        .transpose()?
+        .map(Arc::new);
+    let router = Arc::new(Router::with_dns(
+        routing, outbounds, dns, base, &data, &rules.0,
+    )?);
+    let (tunnels, listeners): (Vec<_>, Vec<_>) = inbounds
+        .into_iter()
+        .partition(|(_, spec)| spec.protocol == Protocol::Tun);
+    let tunnels = tunnels
+        .into_iter()
+        .map(|(name, spec)| (name, spec.tun.expect("validated TUN settings")))
+        .collect();
+    let listeners = listeners
         .into_iter()
         .map(|(name, spec)| {
-            let address = spec.listen;
+            let address = spec.listen.expect("validated socket listener");
             let label = format!("config_files.{source}/{name}");
-            let mut node = prepare_node(name, spec, &user_sets, Arc::clone(&router), base)
+            let mut node = prepare_node(name, address, spec, &user_sets, Arc::clone(&router), base)
                 .with_context(|| format!("inbound {label}"))?;
             node.label = label;
             Ok((address, Arc::new(node)))
@@ -42,13 +76,19 @@ pub(super) async fn prepare(source: &str, path: &Path, cache: &Path) -> Result<P
         refresh.commit_initial()?;
     }
     Ok(Prepared {
+        name: source.to_owned(),
+        tunnels,
+        router,
+        fake_ip,
         listeners,
         refresh: refresh.map(|refresh| (data, refresh)),
+        rules,
     })
 }
 
 fn prepare_node(
     name: String,
+    address: SocketAddr,
     spec: Inbound,
     groups: &BTreeMap<String, UserSet>,
     router: Arc<Router>,
@@ -77,6 +117,9 @@ fn prepare_node(
     let mut trojan = None;
     let mut vmess = None;
     let mut mieru = None;
+    let mut snell = None;
+    let mut masque = None;
+    let mut naive = None;
     let mut vision = false;
     ensure!(
         spec.protocol == Protocol::Hysteria2 || spec.hysteria2.is_none(),
@@ -94,7 +137,134 @@ fn prepare_node(
         spec.protocol == Protocol::Mieru || spec.mieru.is_none(),
         "mieru settings require the Mieru protocol"
     );
+    ensure!(
+        spec.protocol == Protocol::Snell || spec.snell.is_none(),
+        "snell requires the Snell protocol"
+    );
+    ensure!(
+        spec.protocol == Protocol::Masque || spec.masque.is_none(),
+        "masque requires the MASQUE protocol"
+    );
+    ensure!(
+        spec.protocol == Protocol::Tproxy || spec.tproxy.is_none(),
+        "tproxy settings require the TPROXY protocol"
+    );
+    ensure!(
+        spec.protocol == Protocol::Naive || spec.naive.is_none(),
+        "naive settings require the Naive protocol"
+    );
+    let mut tproxy = None;
+    let mut credentials = None;
     match spec.protocol {
+        Protocol::Redirect | Protocol::Tproxy => {
+            ensure!(
+                cfg!(target_os = "linux"),
+                "transparent inbounds are only available on Linux"
+            );
+            ensure!(
+                address.port() != 0
+                    && spec.user_set.is_none()
+                    && spec.cipher.is_none()
+                    && spec.password.is_none()
+                    && spec.server_key.is_none()
+                    && matches!(spec.transport, Transport::Raw)
+                    && matches!(spec.security, Security::None),
+                "transparent inbounds require a fixed port and raw transport",
+            );
+            if spec.protocol == Protocol::Tproxy {
+                let settings = spec.tproxy.unwrap_or_default();
+                ensure!(
+                    !settings.network.is_empty()
+                        && settings.network.len() <= 2
+                        && (settings.network.len() == 1
+                            || settings.network[0] != settings.network[1]),
+                    "tproxy.network requires tcp, udp, or both",
+                );
+                tproxy = Some((address, settings));
+            }
+        }
+        Protocol::Http | Protocol::Socks5 => {
+            if spec.protocol == Protocol::Http {
+                ensure!(
+                    matches!(spec.transport, Transport::Raw)
+                        && matches!(spec.security, Security::None),
+                    "HTTP uses a plain TCP listener"
+                );
+            }
+            if let Some(group) = &spec.user_set {
+                let group = groups.get(group).context("unknown proxy user_set")?;
+                credentials = Some(passwords::Named::new(
+                    &group.0,
+                    spec.protocol,
+                    &users,
+                    base,
+                )?);
+            }
+            ensure!(
+                credentials.is_some() || address.ip().is_loopback(),
+                "HTTP and SOCKS5 listeners outside loopback require user_set"
+            );
+        }
+        Protocol::Naive => {
+            ensure!(
+                matches!(spec.transport, Transport::Raw),
+                "Naive selects HTTP/2 or HTTP/3 through TLS ALPN"
+            );
+            let group = spec
+                .user_set
+                .as_deref()
+                .and_then(|name| groups.get(name).map(|set| &set.0))
+                .context("Naive user_set is required")?;
+            naive = Some(naive::local(
+                spec.naive.clone(),
+                &spec.security,
+                group,
+                &users,
+                base,
+            )?);
+        }
+        Protocol::Masque => {
+            ensure!(
+                matches!(spec.transport, Transport::Raw),
+                "MASQUE selects HTTP/2 or HTTP/3 through TLS ALPN"
+            );
+            ensure!(
+                spec.user_set.is_none(),
+                "MASQUE uses username and password authentication"
+            );
+            let settings = spec
+                .masque
+                .clone()
+                .context("masque is required for MASQUE inbounds")?;
+            masque = Some(proxy_core::protocol::masque::Server::new(
+                settings,
+                &spec.security,
+                base,
+            )?);
+        }
+        Protocol::Snell => {
+            ensure!(
+                matches!(spec.transport, Transport::Raw) && matches!(spec.security, Security::None),
+                "Snell uses its native TCP transport and encryption"
+            );
+            ensure!(
+                spec.user_set.is_none(),
+                "Snell authenticates with a single PSK"
+            );
+            let settings = spec.snell.context("snell is required for Snell inbounds")?;
+            snell = Some(proxy_core::protocol::snell::Server::new(
+                settings.psk.read(base)?,
+                settings.version,
+                settings.mode,
+            )?);
+            users.replace(vec![UserSpec {
+                uid: 1,
+                uuid: proxy_core::users::synthetic_uid(1),
+                flow: None,
+                speed_limit: 0,
+                device_limit: 0,
+            }])?;
+        }
         Protocol::Mieru => {
             ensure!(
                 matches!(spec.transport, Transport::Raw) && matches!(spec.security, Security::None),
@@ -108,10 +278,6 @@ fn prepare_node(
             let settings = spec.mieru.unwrap_or_default();
             mieru = Some(mieru::local(&users, group, base, settings)?);
         }
-        Protocol::Socks5 => ensure!(
-            spec.user_set.is_none() && spec.listen.ip().is_loopback(),
-            "SOCKS5 no-auth listener must use a loopback address"
-        ),
         Protocol::Hysteria2 | Protocol::Tuic => {
             let group = spec
                 .user_set
@@ -236,7 +402,7 @@ fn prepare_node(
             );
             users.replace(specs)?;
             shadowsocks = Some(proxy_core::protocol::shadowsocks::Server::new(
-                spec.listen,
+                address,
                 cipher,
                 password,
                 (!keys.is_empty()).then_some(keys),
@@ -273,7 +439,16 @@ fn prepare_node(
     } else {
         None
     };
-    let ingress = if quic.is_none() && (quic_transport.is_none() || xhttp_h3) {
+    let ingress = if masque.is_some() || naive.is_some() {
+        if naive.as_ref().is_some_and(|server| server.http2)
+            || masque.as_ref().is_some_and(|server| server.http2)
+        {
+            let security = proxy_core::security::with_alpn(&spec.security, "h2");
+            Some(Ingress::new(Transport::Raw, &security, base)?)
+        } else {
+            None
+        }
+    } else if quic.is_none() && (quic_transport.is_none() || xhttp_h3) {
         let mut ingress = Ingress::new(spec.transport, &spec.security, base)?;
         if vision && vless_encryption.is_none() {
             ingress.enable_vision()?;
@@ -283,12 +458,18 @@ fn prepare_node(
         None
     };
     let mut state = NodeState::local(name, spec.protocol, ingress, users, router);
+    state.udp_over_tcp = spec.udp_over_tcp;
+    state.credentials = credentials;
     state.shadowsocks = shadowsocks;
+    state.tproxy = tproxy;
     state.quic = quic;
     state.quic_transport = quic_transport;
     state.anytls = anytls;
     state.trojan = trojan;
     state.vmess = vmess;
+    state.snell = snell;
+    state.masque = masque;
+    state.naive = naive;
     state.mieru = mieru;
     state.vless_encryption = vless_encryption;
     if let Some(settings) = &spec.multiplex {
