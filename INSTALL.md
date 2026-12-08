@@ -10,7 +10,7 @@ hoặc V2Node, quản trị service và xử lý sự cố.
 | Hệ điều hành | Linux x86_64 hoặc ARM64 |
 | Init | systemd (khuyến nghị) hoặc OpenRC |
 | Quyền | root |
-| Lệnh | `curl`, `sha256sum`; `openssl` nếu dùng `--self-signed` |
+| Lệnh | `curl`, `sha256sum` (tự cài qua apt/dnf/yum/apk nếu thiếu); `openssl` nếu dùng `--self-signed` |
 | Mạng | Truy cập được GitHub (hoặc dùng `--mirror` / `--local-binary`) |
 | Panel | Có token node và node ID; API node của panel phải bật |
 
@@ -44,22 +44,19 @@ Sau khi chạy, installer:
 4. Tạo user hệ thống `youyi`, unit `youyi.service`, bật khởi động cùng máy.
 5. Kiểm tra cấu hình bằng `youyi check` trước khi chạy service.
 
-### 2.2 Panel V2Node
+### 2.2 Panel V2Node (cú pháp mới, khuyến nghị)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh | bash -s -- install \
-  --panel-url=https://panel.example.com \
-  --api-key=<server_token> \
-  --node-id=122 \
-  --panel-type=v2node
+curl -fsSLo youyi-install.sh https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh
+bash youyi-install.sh --interface v2node \
+  --api-host 'https://panel.example.com' \
+  --node-id '122' \
+  --api-key '<server_token>'
 ```
 
-Kiểu gọi tương thích v2node (không có subcommand, dùng `--api-host`) cũng được:
-
-```bash
-curl -fsSL .../install.sh | bash -s -- --api-host=https://panel.example.com \
-  --api-key=<server_token> --node-id=122 --panel-type=v2node
-```
+`--interface` mặc định là `v2node`, `--api-host` tự bỏ dấu `/` cuối. Cách gọi
+cũ (`--panel-url` + `--panel-type=v2node`) vẫn được giữ để các server đã cài
+chạy lại script không bị lỗi.
 
 ## 3. Bảng tham số
 
@@ -72,11 +69,12 @@ curl -fsSL .../install.sh | bash -s -- --api-host=https://panel.example.com \
 | `log [-f]` | Xem log (journalctl) |
 | `config` | In cấu hình hiện tại |
 | `uninstall [--purge]` | Gỡ đặt; `--purge` xoá cả `/etc/youyi` và user |
-| `--panel-url=URL` | URL panel, bắt buộc HTTPS. Alias: `--api-host`, `--url` |
+| `--interface=TYPE` | `v2node` (mặc định), `v2board` (UniProxy per-protocol), `auto` (V2Node trước, fallback UniProxy) |
+| `--api-host=URL` | URL panel, bắt buộc HTTPS; tự bỏ `/` cuối. Alias: `--panel-url`, `--url` |
 | `--api-key=KEY` | Token node. Alias: `--panel-key`, `--token` |
 | `--node-id=ID` | ID node; nhiều ID cách nhau dấu phẩy |
 | `--node-type=TYPE` | `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `anytls`, `mieru` |
-| `--panel-type=TYPE` | `v2board-uniproxy` (khuyến nghị cho node thường) = UniProxy; `v2board` = auto (V2Node trước); `v2node` = chỉ V2Node; alias: `xboard`, `v3board`, `xiaov2board` |
+| `--panel-type=TYPE` | Cách gọi cũ: `v2board-uniproxy` = UniProxy; `v2board` = auto; `v2node` = V2Node; alias: `xboard`, `v3board`, `xiaov2board` |
 | `--cert-mode=none` | Không quản lý cert (REALITY hoặc không TLS) |
 | `--cert-mode=file` | Dùng cert có sẵn trên máy (node thường) |
 | `--cert-file` / `--key-file` | Đường dẫn cert/key (mặc định `/etc/youyi/cert/{cert,key}.pem`) |

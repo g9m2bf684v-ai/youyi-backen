@@ -20,16 +20,24 @@ Một binary dùng cho cả **UniProxy** (node thường) và **V2Node API**:
 
 ## Cài đặt một dòng
 
-Chạy bằng `root` trên VPS Linux (x86_64/ARM64, systemd hoặc OpenRC). Lệnh cho
-node thường (UniProxy: VLESS/REALITY, VMess, Trojan, AnyTLS...):
+Chạy bằng `root` trên VPS Linux (x86_64/ARM64, systemd hoặc OpenRC/Alpine).
+Lệnh chuẩn cho node **v2node** (tương thích cú pháp Oxrift):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh | bash -s -- install \
-  --panel-url=https://panel.example.com \
-  --api-key=<server_token THẬT> \
-  --node-id=266 \
-  --node-type=vless \
-  --panel-type=v2board-uniproxy
+curl -fsSLo youyi-install.sh https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh
+bash youyi-install.sh --interface v2node \
+  --api-host 'https://panel.example.com' \
+  --node-id '12' \
+  --api-key '<server_token THẬT>'
+```
+
+Node thường (UniProxy: VLESS/REALITY, VMess, Trojan, AnyTLS...) dùng
+`--interface v2board` kèm `--node-type`; chế độ auto dùng `--interface auto`:
+
+```bash
+bash youyi-install.sh --interface v2board \
+  --api-host 'https://panel.example.com' --node-id '266' \
+  --node-type vless --api-key '<server_token>'
 ```
 
 Có cert riêng cho node TLS/AnyTLS:
@@ -74,7 +82,8 @@ Installer sẽ:
 
 | Tham số | Ý nghĩa |
 | --- | --- |
-| `--panel-url=URL` | Panel, bắt buộc HTTPS (alias `--api-host`, `--url`) |
+| `--interface=TYPE` | `v2node` (mặc định) / `v2board` / `auto` |
+| `--api-host=URL` | Panel, bắt buộc HTTPS; tự bỏ dấu `/` cuối (alias `--panel-url`, `--url`) |
 | `--api-key=KEY` | Server token của node (alias `--token`) |
 | `--node-id=ID[,ID]` | Node ID, có thể nhiều ID |
 | `--node-type=TYPE` | `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `anytls`, `mieru` |

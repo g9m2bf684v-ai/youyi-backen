@@ -2,14 +2,14 @@
 #
 # Youyi-Backend one-line installer / manager
 #
-#   curl -fsSL https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh \
-#     | bash -s -- install \
-#       --panel-url=https://panel.example.com \
-#       --api-key=<server token> \
-#       --node-id=266 \
-#       --node-type=vless \
-#       --panel-type=v2board-uniproxy \
-#       --cert-mode=none
+# One-line install (Oxrift-compatible flags; --interface defaults to v2node):
+#   curl -fsSLo youyi-install.sh https://raw.githubusercontent.com/g9m2bf684v-ai/youyi-backen/main/install.sh
+#   bash youyi-install.sh --interface v2node \
+#     --api-host 'https://panel.example.com' --node-id '12' --api-key '<server token>'
+#
+# Classic UniProxy (per-protocol node), or auto (V2Node first, UniProxy fallback):
+#   bash youyi-install.sh --interface v2board --node-type vless ...
+#   bash youyi-install.sh --interface auto --node-type vless ...
 #
 # Commands:
 #   install            install or reconfigure (default when only flags are given)
@@ -18,7 +18,7 @@
 #   start | stop | restart | status | log | config | uninstall
 #
 # Both classic panels (v2board / xboard / v3board) and the v2node API are
-# supported by the same binary; pick one with --panel-type.
+# supported by the same binary; pick one with --interface (legacy: --panel-type).
 #
 set -euo pipefail
 
@@ -38,11 +38,11 @@ SERVICE_USER="youyi"
 
 REPO_DEFAULT="$DEFAULT_REPO"
 REPO="${YOUYI_REPO:-}"
-VERSION=""
+VERSION="${YOUYI_VERSION:-}"
 BETA=0
 MIRROR="${YOUYI_MIRROR:-}"
-DOWNLOAD_URL=""
-LOCAL_BINARY=""
+DOWNLOAD_URL="${YOUYI_DOWNLOAD_URL:-${YOUYI_BINARY_URL:-}}"
+LOCAL_BINARY="${YOUYI_LOCAL_BINARY:-}"
 
 CMD=""
 PANEL_URL=""
@@ -104,16 +104,20 @@ Commands:
   uninstall [--purge]
 
 Panel and node options:
-  --panel-url=URL        Panel base URL (alias: --api-host, --url)
-  --api-key=KEY          Node communication token (alias: --panel-key, --token)
+  --interface=TYPE       v2node  = V2Node API only (default)
+                         v2board = classic per-protocol UniProxy
+                         auto    = V2Node first, then UniProxy
+  --api-host=URL         Panel base URL; a trailing "/" is removed
+                         (aliases: --panel-url, --url, --host)
+  --api-key=KEY          Node communication token
+                         (aliases: --panel-key, --token, --key)
   --node-id=ID[,ID]      Node ID(s) assigned to this server
   --node-type=TYPE       vless | vmess | trojan | shadowsocks | hysteria2 |
-                         tuic | anytls | mieru   (classic panels)
-  --interface=v2node      Alias kept for the original Oxrift installer (same as --panel-type=v2node)
-  --panel-type=TYPE      v2board-uniproxy   = classic per-protocol node (recommended)
-                         v2board            = auto: V2Node first, then UniProxy
-                         v2node             = V2Node API only
-                         xboard / v3board   = classic (aliases)
+                         tuic | anytls | mieru
+                         (required for --interface=v2board, optional for auto)
+  --panel-type=TYPE      Legacy spelling kept for old servers:
+                         v2board-uniproxy = classic, v2board = auto,
+                         v2node = V2Node, xboard / v3board = classic
 
   REALITY/TLS node thuong: dung v2board-uniproxy. Neu panel co ca row V2Node
   khac cau hinh, auto (v2board) co the chon nham TLS thay vi REALITY.
@@ -140,6 +144,8 @@ Binary source:
   --mirror=URL           GitHub mirror prefix, e.g. https://ghproxy.com
   --download-url=URL     download the binary from an explicit URL
   --local-binary=PATH    install a binary already on this machine
+  Environment: YOUYI_REPO, YOUYI_MIRROR, YOUYI_VERSION,
+               YOUYI_DOWNLOAD_URL (or YOUYI_BINARY_URL), YOUYI_LOCAL_BINARY
 
 Examples:
   # node thuong (UniProxy): VLESS/REALITY, VMess, Trojan, AnyTLS...
@@ -161,7 +167,34 @@ EOF
 }
 
 need_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "Please run as root (sudo -i)."; }
-require_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"; }
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+require_cmd() { have_cmd "$1" || die "Missing required command: $1"; }
+
+install_packages() {
+    if have_cmd apk; then
+        apk add --no-cache "$@"
+    elif have_cmd apt-get; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+    elif have_cmd dnf; then
+        dnf install -y "$@"
+    elif have_cmd yum; then
+        yum install -y "$@"
+    else
+        return 1
+    fi
+}
+
+ensure_base_tools() {
+    if ! have_cmd curl; then
+        log "curl is missing; installing it with the system package manager"
+        install_packages curl ca-certificates \
+            || die "curl is required. Install it first (apk add curl / apt install curl)."
+    fi
+    if ! have_cmd sha256sum; then
+        log "sha256sum is missing; installing coreutils"
+        install_packages coreutils || die "sha256sum is required (install coreutils)."
+    fi
+}
 
 detect_arch() {
     case $(uname -m) in
@@ -260,11 +293,12 @@ parse_args() {
             --node-id|--node) NODE_ID=$value ;;
             --node-type|--type|--protocol) NODE_TYPE=$value ;;
             --panel-type|--panel) PANEL_TYPE=$value ;;
-            --interface)
+            --interface|--panel-interface)
                 case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
                     v2node) PANEL_TYPE=v2node ;;
-                    v2board|auto) PANEL_TYPE=v2board ;;
-                    *) die "--interface only accepts v2node (got '$value')" ;;
+                    v2board|v2board-uniproxy|uniproxy|classic) PANEL_TYPE=v2board-uniproxy ;;
+                    auto) PANEL_TYPE=v2board ;;
+                    *) die "--interface accepts v2node, v2board or auto (got '$value')" ;;
                 esac
                 ;;
             --cert-mode) CERT_MODE=$value ;;
@@ -447,10 +481,29 @@ write_config() {
 }
 
 run_as_service() {
-    if id "$SERVICE_USER" >/dev/null 2>&1; then
+    id "$SERVICE_USER" >/dev/null 2>&1 || { "$@"; return; }
+    if have_cmd runuser; then
         runuser -u "$SERVICE_USER" -- "$@"
+    elif have_cmd su; then
+        su -s /bin/sh -c "$(printf '%q ' "$@")" "$SERVICE_USER"
     else
         "$@"
+    fi
+}
+
+create_service_user() {
+    id "$SERVICE_USER" >/dev/null 2>&1 && return 0
+    if have_cmd useradd; then
+        useradd --system --user-group --no-create-home \
+            --shell /usr/sbin/nologin "$SERVICE_USER"
+    elif have_cmd adduser; then
+        # Alpine/BusyBox: no useradd, no --user-group.
+        if have_cmd addgroup && ! grep -q "^$SERVICE_USER:" /etc/group 2>/dev/null; then
+            addgroup -S "$SERVICE_USER"
+        fi
+        adduser -S -D -H -G "$SERVICE_USER" -s /sbin/nologin "$SERVICE_USER"
+    else
+        die "Cannot create the $SERVICE_USER user (need useradd or adduser)."
     fi
 }
 
@@ -458,9 +511,7 @@ ensure_user_and_dirs() {
     if [[ ! -e "$CONF_FILE" && -e "${CONF_DIR}/youyi.yaml" ]]; then
         mv -f -- "${CONF_DIR}/youyi.yaml" "$CONF_FILE" || true
     fi
-    if ! id "$SERVICE_USER" >/dev/null 2>&1; then
-        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
-    fi
+    create_service_user
     install -d -m 0750 -o root -g "$SERVICE_USER" "$CONF_DIR"
     install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CERT_DIR"
     install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CONF_DIR/.youyi-cache"
@@ -651,38 +702,64 @@ write_management_wrapper() {
     cat >"$WORK/youyi" <<WRAPPER
 #!/usr/bin/env bash
 # Youyi management entry point: local service commands, everything else goes
-# to the proxy core.
+# to the proxy core. Works with systemd and OpenRC (Alpine).
 set -euo pipefail
 CORE="${CORE}"
 CONF="${CONF_FILE}"
-STATE="${STATE_FILE}"
 SERVICE="${SERVICE}"
 REPO="\${YOUYI_REPO:-$repo}"
 MIRROR="\${YOUYI_MIRROR:-$mirror}"
+manager() {
+  if [[ -d /run/systemd/system ]]; then printf 'systemd'
+  elif command -v rc-service >/dev/null 2>&1; then printf 'openrc'
+  else printf 'none'; fi
+}
+svc() {
+  local action=\$1
+  case "\$(manager)" in
+    systemd) systemctl "\$action" "\$SERVICE" ;;
+    openrc) rc-service "\$SERVICE" "\$action" ;;
+    *) echo "No systemd/OpenRC detected; run: \$CORE run --config \$CONF" >&2; return 1 ;;
+  esac
+}
 case "\${1:-}" in
   start|stop|restart)
     [[ \${EUID:-\$(id -u)} -eq 0 ]] || { echo "Please run as root." >&2; exit 1; }
-    systemctl "\$1" "\$SERVICE" ;;
+    svc "\$1" ;;
   status)
     if [[ -x "\$CORE" ]]; then printf 'Binary : %s (%s)\n' "\$CORE" "\$("\$CORE" --version 2>/dev/null || echo unknown)"; fi
     [[ -f "\$CONF" ]] && printf 'Config : %s\n' "\$CONF"
-    systemctl status "\$SERVICE" --no-pager -l || true ;;
+    case "\$(manager)" in
+      systemd) systemctl status "\$SERVICE" --no-pager -l || true ;;
+      openrc) rc-service "\$SERVICE" status || true ;;
+      *) ;;
+    esac ;;
   log)
     shift
-    exec journalctl -u "\$SERVICE" -n 200 "\$@" ;;
+    case "\$(manager)" in
+      systemd) exec journalctl -u "\$SERVICE" -n 200 "\$@" ;;
+      openrc) exec tail -n 200 "\$@" /var/log/youyi.log ;;
+      *) echo "No service manager detected." >&2; exit 1 ;;
+    esac ;;
   config)
     [[ -f "\$CONF" ]] || { echo "No configuration at \$CONF" >&2; exit 1; }
     cat "\$CONF" ;;
   uninstall)
     [[ \${EUID:-\$(id -u)} -eq 0 ]] || { echo "Please run as root." >&2; exit 1; }
-    systemctl stop "\$SERVICE" >/dev/null 2>&1 || true
-    systemctl disable "\$SERVICE" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/\$SERVICE.service"
-    systemctl daemon-reload || true
+    svc stop >/dev/null 2>&1 || true
+    case "\$(manager)" in
+      systemd)
+        systemctl disable "\$SERVICE" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/\$SERVICE.service"
+        systemctl daemon-reload || true ;;
+      openrc)
+        rc-update del "\$SERVICE" default >/dev/null 2>&1 || true
+        rm -f "/etc/init.d/\$SERVICE" ;;
+    esac
     rm -f "\$CORE"
     if [[ "\${2:-}" == "--purge" ]]; then
       rm -rf "\$(dirname "\$CONF")"
-      userdel youyi 2>/dev/null || true
+      userdel youyi 2>/dev/null || deluser youyi 2>/dev/null || true
       echo "Uninstalled and removed the configuration directory."
     else
       echo "Uninstalled. Configuration kept in \$(dirname "\$CONF") (add --purge to remove it)."
@@ -719,7 +796,6 @@ WRAPPER
             -o "$INSTALLER" 2>/dev/null || true
     fi
 }
-
 # --------------------------------------------------------------- cert files --
 certificate_preflight() {
     local node_state_line id iface type mode cert key
@@ -734,8 +810,8 @@ certificate_preflight() {
         install -d -m 0750 -o root -g "$SERVICE_USER" \
             "$(dirname "$cert")" "$(dirname "$key")" 2>/dev/null || true
         if [[ -f "$cert" && -f "$key" ]] && id "$SERVICE_USER" >/dev/null 2>&1; then
-            if ! runuser -u "$SERVICE_USER" -- test -r "$cert" 2>/dev/null \
-                || ! runuser -u "$SERVICE_USER" -- test -r "$key" 2>/dev/null; then
+            if ! run_as_service test -r "$cert" 2>/dev/null \
+                || ! run_as_service test -r "$key" 2>/dev/null; then
                 die "Certificate files are not readable by user $SERVICE_USER: $cert / $key
   * copy them into ${CERT_DIR} and fix ownership:
       install -m 0640 -o root -g $SERVICE_USER $cert ${CERT_DIR}/cert.pem
@@ -855,13 +931,19 @@ restart_service() {
 }
 
 # ---------------------------------------------------------------- commands --
+normalize_panel_url() {
+    local url=${1:-}
+    while [[ "$url" == */ ]]; do url=${url%/}; done
+    printf '%s' "$url"
+}
+
 validate_common() {
-    [[ -n "$PANEL_URL" ]] || die "--panel-url is required."
+    [[ -n "$PANEL_URL" ]] || die "--api-host/--panel-url is required."
     [[ -n "$API_KEY" ]] || die "--api-key is required."
     [[ -n "$NODE_ID" ]] || die "--node-id is required."
     [[ "$NODE_ID" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] \
         || die "--node-id must be a positive integer (or comma separated list)."
-    PANEL_URL=${PANEL_URL%/}
+    PANEL_URL=$(normalize_panel_url "$PANEL_URL")
     [[ "$PANEL_URL" =~ ^https://[^[:space:]]+$ || "$PANEL_URL" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$ ]] \
         || die "The panel URL must start with https:// (localhost http:// is allowed for testing)."
     [[ "$PANEL_URL" != *[[:cntrl:]]* && "$API_KEY" != *[[:cntrl:]]* ]] \
@@ -873,7 +955,7 @@ validate_common() {
     CERT_MODE=$(normalize_cert_mode "${CERT_MODE:-none}")
     case "$PANEL_TYPE" in
         v2board)
-            [[ -n "$NODE_TYPE" ]] || die "--node-type is required for --panel-type=v2board-uniproxy (vless, vmess, trojan, ...)."
+            [[ -n "$NODE_TYPE" ]] || die "--node-type is required for --interface=v2board (vless, vmess, trojan, ...)."
             NODE_TYPE=$(normalize_node_type "$NODE_TYPE")
             ;;
         auto)
@@ -935,10 +1017,8 @@ cmd_install() {
     local manager staged ids id
     manager=$(service_manager)
     [[ "$manager" != none ]] || die "systemd or OpenRC is required."
-    require_cmd curl
-    require_cmd sha256sum
-    require_cmd useradd
-    require_cmd runuser
+    ensure_base_tools
+    require_cmd id
     detect_arch
     resolve_repo
     ensure_user_and_dirs
@@ -1004,8 +1084,8 @@ cmd_add() {
     [[ -f "$STATE_FILE" ]] || die "No installation found ($CONF_FILE). Run: bash install.sh install ..."
     local stored_url
     stored_url=$(state_get "$STATE_FILE" panel_url || true)
-    PANEL_URL=${PANEL_URL%/}
-    if [[ -n "$PANEL_URL" && "$PANEL_URL" != "${stored_url%/}" ]]; then
+    PANEL_URL=$(normalize_panel_url "$PANEL_URL")
+    if [[ -n "$PANEL_URL" && "$PANEL_URL" != "$(normalize_panel_url "$stored_url")" ]]; then
         die "add keeps the existing panel ($stored_url). Use install to change the panel."
     fi
     PANEL_URL=${PANEL_URL:-$stored_url}
@@ -1016,10 +1096,8 @@ cmd_add() {
     local id manager staged
     manager=$(service_manager)
     [[ "$manager" != none ]] || die "systemd or OpenRC is required."
-    require_cmd curl
-    require_cmd sha256sum
-    require_cmd useradd
-    require_cmd runuser
+    ensure_base_tools
+    require_cmd id
     detect_arch
     resolve_repo
     make_work_dir
@@ -1048,8 +1126,7 @@ cmd_update() {
     local manager staged
     manager=$(service_manager)
     [[ "$manager" != none ]] || die "systemd or OpenRC is required."
-    require_cmd curl
-    require_cmd sha256sum
+    ensure_base_tools
     detect_arch
     resolve_repo
     make_work_dir
